@@ -323,7 +323,7 @@ async function notifyPppoeStatusChange(pool, customer, event, routerName, conn =
 
 async function notifyTechnicianNewCustomer(pool, technician, customer) {
     if (!technician || !technician.telegram_id) return;
-    
+
     const msg = `🆕 *PELANGGAN BARU*\n\n` +
                 `👤 Nama: ${customer.name}\n` +
                 `📱 WA: ${customer.phone}\n` +
@@ -342,11 +342,82 @@ async function notifyTechnicianNewCustomer(pool, technician, customer) {
             text: msg,
             parse_mode: 'Markdown'
         }, { timeout: 10000 });
-        
+
         console.log(`[TG] Tech Notification sent to ${technician.username}`);
     } catch (e) {
         console.error('[TG] Tech Notification Error:', e.message);
     }
+}
+
+/**
+ * Validate Midtrans webhook signature
+ * @param {string} orderId - Order ID from Midtrans
+ * @param {string} statusCode - Status code from Midtrans
+ * @param {string} grossAmount - Amount from Midtrans
+ * @param {string} signatureKey - Signature key from Midtrans
+ * @param {string} serverKey - Your Midtrans Server Key
+ * @returns {boolean}
+ */
+function validateMidtransSignature(orderId, statusCode, grossAmount, signatureKey, serverKey) {
+    const crypto = require('crypto');
+    const input = orderId + statusCode + grossAmount + serverKey;
+    const calculatedSignature = crypto.createHash('sha512').update(input).digest('hex');
+    return crypto.timingSafeEqual(Buffer.from(calculatedSignature), Buffer.from(signatureKey));
+}
+
+/**
+ * Validate Tripay webhook signature
+ * @param {string} merchantRef - Merchant reference
+ * @param {string} amount - Amount
+ * @param {string} signature - Signature from callback
+ * @param {string} privateKey - Your Tripay Private Key
+ * @returns {boolean}
+ */
+function validateTripaySignature(merchantRef, amount, signature, privateKey) {
+    const crypto = require('crypto');
+    const input = merchantRef + amount + privateKey;
+    const calculatedSignature = crypto.createHash('sha256').update(input).digest('hex');
+    return crypto.timingSafeEqual(Buffer.from(calculatedSignature), Buffer.from(signature));
+}
+
+/**
+ * Validate Flip webhook signature
+ * @param {string} signature - Signature from Flip header (x-signature)
+ * @param {string} body - Raw request body
+ * @param {string} secretKey - Your Flip Secret Key
+ * @returns {boolean}
+ */
+function validateFlipSignature(signature, body, secretKey) {
+    const crypto = require('crypto');
+    const expectedSignature = crypto.createHmac('sha256', secretKey).update(body).digest('hex');
+    return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature));
+}
+
+/**
+ * Validate Xendit webhook signature
+ * @param {string} signature - Signature from Xendit header (x-callback-token)
+ * @param {string} expectedToken - Your Xendit Callback Token
+ * @returns {boolean}
+ */
+function validateXenditSignature(signature, expectedToken) {
+    const crypto = require('crypto');
+    return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedToken));
+}
+
+/**
+ * Validate Duitku webhook signature
+ * @param {string} merchantCode - Merchant code
+ * @param {string} amount - Amount
+ * @param {string} merchantOrderId - Merchant order ID
+ * @param {string} signature - Signature from callback
+ * @param {string} merchantKey - Your Duitku Merchant Key
+ * @returns {boolean}
+ */
+function validateDuitkuSignature(merchantCode, amount, merchantOrderId, signature, merchantKey) {
+    const crypto = require('crypto');
+    const input = merchantCode + amount + merchantOrderId + merchantKey;
+    const calculatedSignature = crypto.createHash('sha256').update(input).digest('hex').toUpperCase();
+    return crypto.timingSafeEqual(Buffer.from(calculatedSignature.toUpperCase()), Buffer.from(signature.toUpperCase()));
 }
 
 module.exports = {

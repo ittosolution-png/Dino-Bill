@@ -4,36 +4,58 @@ const { sendWhatsApp, sendTelegram, sendTelegramPppoe } = require('../helpers/no
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 let pool;
 
-// Configure multer for logo uploads
-const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        const uploadDir = path.join(__dirname, '../public/uploads');
-        if (!fs.existsSync(uploadDir)) {
-            fs.mkdirSync(uploadDir, { recursive: true });
+// Configure multer for uploads with strict validation
+function createUploadStorage(subDir, allowedTypes, maxSize) {
+    return multer.diskStorage({
+        destination: (req, file, cb) => {
+            const uploadDir = path.join(__dirname, '../public/uploads', subDir);
+            if (!fs.existsSync(uploadDir)) {
+                fs.mkdirSync(uploadDir, { recursive: true });
+            }
+            cb(null, uploadDir);
+        },
+        filename: (req, file, cb) => {
+            const uniqueSuffix = Date.now() + '-' + crypto.randomBytes(8).toString('hex');
+            const ext = path.extname(file.originalname).toLowerCase();
+            cb(null, `${subDir}-${uniqueSuffix}${ext}`);
         }
-        cb(null, uploadDir);
-    },
-    filename: (req, file, cb) => {
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        const ext = path.extname(file.originalname);
-        cb(null, 'customer_portal_logo-' + uniqueSuffix + ext);
-    }
-});
+    });
+}
 
-const upload = multer({
-    storage: storage,
-    fileFilter: (req, file, cb) => {
-        const filetypes = /jpeg|jpg|png|gif|webp|svg/;
-        const mimetype = filetypes.test(file.mimetype);
-        const extname = filetypes.test(path.extname(file.originalname).toLowerCase());
-        if (mimetype && extname) {
+function createFileFilter(allowedMimes) {
+    return (req, file, cb) => {
+        if (allowedMimes.includes(file.mimetype)) {
             return cb(null, true);
         }
-        cb(new Error('Hanya file gambar yang diperbolehkan!'));
-    },
-    limits: { fileSize: 2 * 1024 * 1024 } // limit 2MB
+        cb(new Error(`Tipe file tidak diperbolehkan: ${file.mimetype}`));
+    };
+}
+
+const uploadLogo = multer({
+    storage: createUploadStorage('logos', ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml'], 2 * 1024 * 1024),
+    fileFilter: createFileFilter(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml']),
+    limits: { fileSize: 2 * 1024 * 1024 }
+});
+
+const uploadQris = multer({
+    storage: createUploadStorage('qris', ['image/jpeg', 'image/png', 'image/webp'], 2 * 1024 * 1024),
+    fileFilter: createFileFilter(['image/jpeg', 'image/png', 'image/webp']),
+    limits: { fileSize: 2 * 1024 * 1024 }
+});
+
+const uploadPwaIcon = multer({
+    storage: createUploadStorage('pwa', ['image/png'], 512 * 1024),
+    fileFilter: createFileFilter(['image/png']),
+    limits: { fileSize: 512 * 1024 }
+});
+
+const uploadProof = multer({
+    storage: createUploadStorage('proofs', ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf'], 3 * 1024 * 1024),
+    fileFilter: createFileFilter(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf']),
+    limits: { fileSize: 3 * 1024 * 1024 }
 });
 
 router.setPool = (dbPool) => { pool = dbPool; };
@@ -92,12 +114,12 @@ router.post('/api/save', async (req, res) => {
     }
 });
 
-router.post('/api/upload-logo', upload.single('logo'), async (req, res) => {
+router.post('/api/upload-logo', uploadLogo.single('logo'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'Tidak ada file yang diunggah' });
         }
-        const logoUrl = '/uploads/' + req.file.filename;
+        const logoUrl = '/uploads/logos/' + req.file.filename;
         // Simpan ke database settings
         await pool.query(
             'INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = ?',
@@ -121,12 +143,12 @@ router.post('/api/clear-logo', async (req, res) => {
     }
 });
 
-router.post('/api/upload-qris', upload.single('qris'), async (req, res) => {
+router.post('/api/upload-qris', uploadQris.single('qris'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'Tidak ada file yang diunggah' });
         }
-        const qrisUrl = '/uploads/' + req.file.filename;
+        const qrisUrl = '/uploads/qris/' + req.file.filename;
         // Simpan ke database settings
         await pool.query(
             'INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = ?',
@@ -150,12 +172,12 @@ router.post('/api/clear-qris', async (req, res) => {
     }
 });
 
-router.post('/api/upload-pwa-icon', upload.single('pwa_icon'), async (req, res) => {
+router.post('/api/upload-pwa-icon', uploadPwaIcon.single('pwa_icon'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'Tidak ada file yang diunggah' });
         }
-        const iconUrl = '/uploads/' + req.file.filename;
+        const iconUrl = '/uploads/pwa/' + req.file.filename;
         await pool.query(
             'INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = ?',
             ['pwa_icon_url', iconUrl, iconUrl]
@@ -166,12 +188,29 @@ router.post('/api/upload-pwa-icon', upload.single('pwa_icon'), async (req, res) 
     }
 });
 
+// PWA Manifest generation with atomic write to prevent race conditions
 router.post('/api/generate-pwa', async (req, res) => {
     try {
         const { pwa_app_name, pwa_short_name, pwa_theme_color, pwa_app_url } = req.body;
-        
+
+        // Validate inputs
+        if (!pwa_app_name || !pwa_short_name || !pwa_theme_color) {
+            return res.status(400).json({ success: false, message: 'Parameter wajib: pwa_app_name, pwa_short_name, pwa_theme_color' });
+        }
+
+        // Sanitize inputs
+        const safeAppName = pwa_app_name.replace(/[<>'"&]/g, '').slice(0, 50);
+        const safeShortName = pwa_short_name.replace(/[<>'"&]/g, '').slice(0, 12);
+        const safeThemeColor = pwa_theme_color.replace(/[^#0-9a-fA-F]/g, '').slice(0, 7);
+        const safeAppUrl = pwa_app_url ? pwa_app_url.replace(/[<>'"&]/g, '').slice(0, 200) : '/portal';
+
         // Save to DB
-        const entries = { pwa_app_name, pwa_short_name, pwa_theme_color, pwa_app_url };
+        const entries = {
+            pwa_app_name: safeAppName,
+            pwa_short_name: safeShortName,
+            pwa_theme_color: safeThemeColor,
+            pwa_app_url: safeAppUrl
+        };
         for (const [key, value] of Object.entries(entries)) {
             await pool.query(
                 'INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = ?',
@@ -185,12 +224,12 @@ router.post('/api/generate-pwa', async (req, res) => {
 
         // Generate manifest.json
         const manifest = {
-            name: pwa_app_name || "Dino Bill Customer",
-            short_name: pwa_short_name || "DinoBill",
-            start_url: "/portal",
+            name: safeAppName,
+            short_name: safeShortName,
+            start_url: safeAppUrl,
             display: "standalone",
-            background_color: pwa_theme_color || "#3B82F6",
-            theme_color: pwa_theme_color || "#3B82F6",
+            background_color: safeThemeColor,
+            theme_color: safeThemeColor,
             icons: [
                 {
                     src: iconUrl,
@@ -209,8 +248,14 @@ router.post('/api/generate-pwa', async (req, res) => {
         if (!fs.existsSync(publicDir)) {
             fs.mkdirSync(publicDir, { recursive: true });
         }
-        
-        fs.writeFileSync(path.join(publicDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+
+        const manifestPath = path.join(publicDir, 'manifest.json');
+        const tempPath = manifestPath + '.tmp.' + crypto.randomBytes(8).toString('hex');
+
+        // Atomic write: write to temp file then rename
+        fs.writeFileSync(tempPath, JSON.stringify(manifest, null, 2));
+        fs.renameSync(tempPath, manifestPath);
+
         res.json({ success: true, message: 'PWA Manifest berhasil digenerate' });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
@@ -222,10 +267,15 @@ router.get('/api/download-android-source', async (req, res) => {
         const { app_name, url, color } = req.query;
         if (!app_name || !url) return res.status(400).send('Missing app_name or url');
 
+        // Sanitize inputs to prevent injection
+        const safeAppName = app_name.replace(/[^a-zA-Z0-9\s\-_]/g, '').slice(0, 50);
+        const safeUrl = url.replace(/[<>'"&]/g, '').slice(0, 200);
+        const safeColor = color ? color.replace(/[^#0-9a-fA-F]/g, '').slice(0, 7) : '#3B82F6';
+
         const archiverModule = await import('archiver');
         res.attachment('Android_Source_Code.zip');
         const archive = new archiverModule.ZipArchive({ zlib: { level: 9 } });
-        
+
         archive.on('error', function(err) {
             throw err;
         });
@@ -233,7 +283,7 @@ router.get('/api/download-android-source', async (req, res) => {
         archive.pipe(res);
 
         // Generate minimal Android project structure
-        const safeName = app_name.replace(/[^a-zA-Z0-9]/g, '');
+        const safeName = safeAppName.replace(/[^a-zA-Z0-9]/g, '');
         const packageName = 'com.dinobill.' + safeName.toLowerCase();
         const packagePath = 'com/dinobill/' + safeName.toLowerCase();
 
@@ -251,7 +301,7 @@ allprojects {
 pluginManagement {
     repositories { gradlePluginPortal(); google(); mavenCentral() }
 }
-rootProject.name = "${app_name}"
+rootProject.name = "${safeAppName}"
 include ':app'
         `.trim(), { name: 'settings.gradle' });
 
@@ -315,15 +365,15 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         webView = new WebView(this);
         setContentView(webView);
-        
+
         WebSettings webSettings = webView.getSettings();
         webSettings.setJavaScriptEnabled(true);
         webSettings.setDomStorageEnabled(true);
-        
+
         webView.setWebViewClient(new WebViewClient());
-        webView.loadUrl("${url}");
+        webView.loadUrl("${safeUrl}");
     }
-    
+
     @Override
     public void onBackPressed() {
         if (webView.canGoBack()) {
@@ -337,7 +387,7 @@ public class MainActivity extends AppCompatActivity {
 
         archive.append(`
 <resources>
-    <string name="app_name">${app_name}</string>
+    <string name="app_name">${safeAppName}</string>
 </resources>
         `.trim(), { name: 'app/src/main/res/values/strings.xml' });
 
@@ -414,7 +464,6 @@ router.post('/api/test-acs', async (req, res) => {
 });
 
 
-
 router.post('/api/test-tripay', async (req, res) => {
     try {
         const tripay = require('../helpers/tripay');
@@ -443,12 +492,30 @@ router.get('/api/users', async (req, res) => {
 // POST - Add user
 router.post('/api/users', async (req, res) => {
     const { username, password, role, telegram_id } = req.body;
+
+    // Validate inputs
+    if (!username || !password) {
+        return res.status(400).json({ success: false, message: 'Username dan password wajib diisi' });
+    }
+    if (username.length < 3 || username.length > 30) {
+        return res.status(400).json({ success: false, message: 'Username 3-30 karakter' });
+    }
+    if (password.length < 8) {
+        return res.status(400).json({ success: false, message: 'Password minimal 8 karakter' });
+    }
+    if (!['admin', 'technician', 'sales'].includes(role)) {
+        return res.status(400).json({ success: false, message: 'Role tidak valid' });
+    }
+
     try {
         const bcrypt = require('bcryptjs');
         const hashed = await bcrypt.hash(password, 10);
         await pool.query('INSERT INTO users (username, password, role, telegram_id) VALUES (?, ?, ?, ?)', [username, hashed, role || 'admin', telegram_id || null]);
         res.json({ success: true, message: 'User berhasil ditambahkan' });
     } catch (e) {
+        if (e.code === 'ER_DUP_ENTRY') {
+            return res.status(400).json({ success: false, message: 'Username sudah digunakan' });
+        }
         res.status(500).json({ success: false, message: e.message });
     }
 });

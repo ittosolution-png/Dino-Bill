@@ -8,12 +8,12 @@ if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto.subtle) {
 }
 
 const makeWASocket = require('@whiskeysockets/baileys').default;
-const { 
-    useMultiFileAuthState, 
-    DisconnectReason, 
-    fetchLatestBaileysVersion, 
-    Browsers, 
-    delay 
+const {
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    Browsers,
+    delay
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode');
@@ -31,6 +31,7 @@ const MAX_RECONNECT_DELAY = 30000;
 let cachedVersion = null;
 let lastUser = null;
 let isInitializing = false;
+let initMutex = Promise.resolve(); // Mutex to prevent concurrent initWhatsApp calls
 
 /**
  * Check if a valid session exists in .baileys_auth
@@ -99,149 +100,159 @@ function scheduleReconnect(pool, delayMs) {
 
 /**
  * Initialize WhatsApp Baileys Client
+ * Uses a mutex to prevent concurrent initialization calls
  */
 async function initWhatsApp(pool) {
-    if (isInitializing) {
-        console.log('[WA-LOCAL] Connection setup already in progress, skipping duplicate call.');
-        return;
-    }
-    isInitializing = true;
+    // Use mutex to serialize initWhatsApp calls
+    const currentInit = initMutex.then(async () => {
+        if (isInitializing) {
+            console.log('[WA-LOCAL] Connection setup already in progress, skipping duplicate call.');
+            return;
+        }
+        isInitializing = true;
 
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-    }
-
-    try {
-        await cleanSocket();
-
-        console.log('[WA-LOCAL] Initializing local WhatsApp client (Baileys)...');
-        connectionStatus = hasSession() ? 'RECONNECTING' : 'INITIALIZING';
-
-        if (!fs.existsSync(AUTH_DIR)) {
-            fs.mkdirSync(AUTH_DIR, { recursive: true });
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
         }
 
-        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-        const version = await getBaileysVersion();
+        try {
+            await cleanSocket();
 
-        sock = makeWASocket({
-            version,
-            auth: state,
-            printQRInTerminal: false,
-            logger: pino({ level: 'silent' }),
-            browser: Browsers.ubuntu('Chrome'),
-            connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 60000,
-            keepAliveIntervalMs: 25000,
-            syncFullHistory: false,
-            shouldSyncHistoryDevices: () => false,
-            maxMsgRetryCount: 3,
-            markOnlineOnConnect: true,
-            getMessage: async () => ({ conversation: '' })
-        });
+            console.log('[WA-LOCAL] Initializing local WhatsApp client (Baileys)...');
+            connectionStatus = hasSession() ? 'RECONNECTING' : 'INITIALIZING';
 
-        sock.ev.on('creds.update', async () => {
-            try {
-                await saveCreds();
-            } catch (err) {
-                console.error('[WA-LOCAL] Error saving credentials:', err.message);
+            if (!fs.existsSync(AUTH_DIR)) {
+                fs.mkdirSync(AUTH_DIR, { recursive: true });
             }
-        });
 
-        sock.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect, qr } = update;
+            const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+            const version = await getBaileysVersion();
 
-            if (qr) {
-                console.log('[WA-LOCAL] QR RECEIVED! Generating DataURL...');
+            sock = makeWASocket({
+                version,
+                auth: state,
+                printQRInTerminal: false,
+                logger: pino({ level: 'silent' }),
+                browser: Browsers.ubuntu('Chrome'),
+                connectTimeoutMs: 60000,
+                defaultQueryTimeoutMs: 60000,
+                keepAliveIntervalMs: 25000,
+                syncFullHistory: false,
+                shouldSyncHistoryDevices: () => false,
+                maxMsgRetryCount: 3,
+                markOnlineOnConnect: true,
+                getMessage: async () => ({ conversation: '' })
+            });
+
+            sock.ev.on('creds.update', async () => {
                 try {
-                    qrData = await qrcode.toDataURL(qr);
-                    connectionStatus = 'WAITING_QR';
-                    console.log('[WA-LOCAL] QR DataURL ready.');
+                    await saveCreds();
                 } catch (err) {
-                    console.error('[WA-LOCAL] QR DataURL Error:', err.message);
+                    console.error('[WA-LOCAL] Error saving credentials:', err.message);
                 }
-            }
+            });
 
-            if (connection === 'close') {
-                const statusCode = lastDisconnect?.error?.output?.statusCode || lastDisconnect?.error?.statusCode;
-                const errMessage = lastDisconnect?.error?.message || lastDisconnect?.error || 'Unknown';
-                console.log(`[WA-LOCAL] Connection closed. Status: ${statusCode || 'none'} (${errMessage})`);
+            sock.ev.on('connection.update', async (update) => {
+                const { connection, lastDisconnect, qr } = update;
 
-                const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
-                const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
-                const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+                if (qr) {
+                    console.log('[WA-LOCAL] QR RECEIVED! Generating DataURL...');
+                    try {
+                        qrData = await qrcode.toDataURL(qr);
+                        connectionStatus = 'WAITING_QR';
+                        console.log('[WA-LOCAL] QR DataURL ready.');
+                    } catch (err) {
+                        console.error('[WA-LOCAL] QR DataURL Error:', err.message);
+                    }
+                }
 
-                // 1. Explicitly logged out by user from WhatsApp app or revoked by WhatsApp server
-                if (isLoggedOut) {
-                    console.log('[WA-LOCAL] Logged out by server/user. Clearing credentials folder...');
+                if (connection === 'close') {
+                    const statusCode = lastDisconnect?.error?.output?.statusCode || lastDisconnect?.error?.statusCode;
+                    const errMessage = lastDisconnect?.error?.message || lastDisconnect?.error || 'Unknown';
+                    console.log(`[WA-LOCAL] Connection closed. Status: ${statusCode || 'none'} (${errMessage})`);
+
+                    const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+                    const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+                    const isConnectionReplaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+
+                    // 1. Explicitly logged out by user from WhatsApp app or revoked by WhatsApp server
+                    // Only clear credentials on CONFIRMED logout (statusCode 401 or DisconnectReason.loggedOut)
+                    if (isLoggedOut) {
+                        console.log('[WA-LOCAL] Logged out by server/user. Clearing credentials folder...');
+                        connectionStatus = 'DISCONNECTED';
+                        qrData = null;
+                        lastUser = null;
+                        reconnectAttempts = 0;
+                        try {
+                            if (fs.existsSync(AUTH_DIR)) {
+                                fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                            }
+                        } catch (e) {}
+                        return;
+                    }
+
+                    // 2. Connection replaced (another active socket)
+                    if (isConnectionReplaced) {
+                        console.log('[WA-LOCAL] Connection replaced by another session. Will not reconnect immediately.');
+                        connectionStatus = 'DISCONNECTED';
+                        return;
+                    }
+
+                    // 3. Status 515: pairing restart required (occurs right after QR scan)
+                    if (isRestartRequired) {
+                        console.log('[WA-LOCAL] QR scanned! Restarting connection to finalize session...');
+                        reconnectAttempts = 0;
+                        scheduleReconnect(pool, 1000);
+                        return;
+                    }
+
+                    // 4. Any other disconnect (network glitch, socket timeout, 428, 503, 408)
+                    // If a session exists, AUTOMATICALLY RECONNECT with backoff!
+                    // IMPORTANT: Only delete auth dir on explicit logout (401/loggedOut), NOT on network errors
+                    if (hasSession()) {
+                        reconnectAttempts++;
+                        const delayMs = Math.min(3000 * Math.pow(1.5, Math.min(reconnectAttempts - 1, 6)), MAX_RECONNECT_DELAY);
+                        console.log(`[WA-LOCAL] Session disconnected. Auto-reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${reconnectAttempts})...`);
+                        scheduleReconnect(pool, delayMs);
+                        return;
+                    }
+
+                    // 5. Idle / unauthenticated (QR code timed out and user hasn't scanned yet)
+                    console.log('[WA-LOCAL] Client disconnected/idle (no active session). Stopping to save CPU.');
                     connectionStatus = 'DISCONNECTED';
                     qrData = null;
-                    lastUser = null;
+
+                } else if (connection === 'connecting') {
+                    if (!qrData && connectionStatus !== 'READY') {
+                        connectionStatus = hasSession() ? 'RECONNECTING' : 'INITIALIZING';
+                    }
+                } else if (connection === 'open') {
+                    console.log('[WA-LOCAL] CLIENT IS READY AND CONNECTED! ✅');
+                    connectionStatus = 'READY';
+                    qrData = null;
                     reconnectAttempts = 0;
-                    try {
-                        if (fs.existsSync(AUTH_DIR)) {
-                            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-                        }
-                    } catch (e) {}
-                    return;
+                    if (sock?.user) {
+                        const rawId = sock.user.id ? sock.user.id.split(':')[0] : '';
+                        lastUser = {
+                            id: rawId,
+                            name: sock.user.name || sock.user.notify || rawId
+                        };
+                        console.log(`[WA-LOCAL] Connected account: ${lastUser.name} (+${lastUser.id})`);
+                    }
                 }
+            });
+        } catch (err) {
+            console.error('[WA-LOCAL] Init Exception:', err.message);
+            connectionStatus = 'DISCONNECTED';
+        } finally {
+            isInitializing = false;
+        }
+    });
 
-                // 2. Connection replaced (another active socket)
-                if (isConnectionReplaced) {
-                    console.log('[WA-LOCAL] Connection replaced by another session. Will not reconnect immediately.');
-                    connectionStatus = 'DISCONNECTED';
-                    return;
-                }
-
-                // 3. Status 515: pairing restart required (occurs right after QR scan)
-                if (isRestartRequired) {
-                    console.log('[WA-LOCAL] QR scanned! Restarting connection to finalize session...');
-                    reconnectAttempts = 0;
-                    scheduleReconnect(pool, 1000);
-                    return;
-                }
-
-                // 4. Any other disconnect (network glitch, socket timeout, 428, 503, 408)
-                // If a session exists, AUTOMATICALLY RECONNECT with backoff!
-                if (hasSession()) {
-                    reconnectAttempts++;
-                    const delayMs = Math.min(3000 * Math.pow(1.5, Math.min(reconnectAttempts - 1, 6)), MAX_RECONNECT_DELAY);
-                    console.log(`[WA-LOCAL] Session disconnected. Auto-reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${reconnectAttempts})...`);
-                    scheduleReconnect(pool, delayMs);
-                    return;
-                }
-
-                // 5. Idle / unauthenticated (QR code timed out and user hasn't scanned yet)
-                console.log('[WA-LOCAL] Client disconnected/idle (no active session). Stopping to save CPU.');
-                connectionStatus = 'DISCONNECTED';
-                qrData = null;
-
-            } else if (connection === 'connecting') {
-                if (!qrData && connectionStatus !== 'READY') {
-                    connectionStatus = hasSession() ? 'RECONNECTING' : 'INITIALIZING';
-                }
-            } else if (connection === 'open') {
-                console.log('[WA-LOCAL] CLIENT IS READY AND CONNECTED! ✅');
-                connectionStatus = 'READY';
-                qrData = null;
-                reconnectAttempts = 0;
-                if (sock?.user) {
-                    const rawId = sock.user.id ? sock.user.id.split(':')[0] : '';
-                    lastUser = {
-                        id: rawId,
-                        name: sock.user.name || sock.user.notify || rawId
-                    };
-                    console.log(`[WA-LOCAL] Connected account: ${lastUser.name} (+${lastUser.id})`);
-                }
-            }
-        });
-    } catch (err) {
-        console.error('[WA-LOCAL] Init Exception:', err.message);
-        connectionStatus = 'DISCONNECTED';
-    } finally {
-        isInitializing = false;
-    }
+    // Update mutex to wait for this initialization to complete
+    initMutex = currentInit;
+    return currentInit;
 }
 
 /**

@@ -37,6 +37,50 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: '1d' }));
 
+// Rate Limiting
+const rateLimit = require('express-rate-limit');
+
+// Global rate limiter (applies to all routes)
+const globalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 500, // limit each IP to 500 requests per windowMs
+  message: { success: false, message: 'Terlalu banyak permintaan, coba lagi nanti' },
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => {
+    // Skip rate limiting for static files and health checks
+    return req.path.startsWith('/public') || req.path === '/health' || req.path === '/favicon.ico';
+  }
+});
+app.use(globalLimiter);
+
+// Stricter rate limiter for auth endpoints
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10, // limit each IP to 10 login attempts per windowMs
+  message: { success: false, message: 'Terlalu banyak percobaan login, coba lagi 15 menit' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// Stricter rate limiter for portal endpoints
+const portalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // limit each IP to 100 requests per windowMs
+  message: { success: false, message: 'Terlalu banyak permintaan ke portal, coba lagi nanti' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// Stricter rate limiter for API endpoints
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 200, // limit each IP to 200 requests per windowMs
+  message: { success: false, message: 'Terlalu banyak permintaan API, coba lagi nanti' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
 let pool; // Global database pool
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
@@ -626,12 +670,33 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
       await addIndexIfNotExist('customers', 'idx_cust_package', 'package_id');
       await addIndexIfNotExist('customers', 'idx_cust_router', 'router_id');
       await addIndexIfNotExist('customers', 'idx_cust_created', 'created_at');
+      // New composite indexes from migration
+      await addIndexIfNotExist('customers', 'idx_customers_status_billing', 'status, billing_method');
+      await addIndexIfNotExist('customers', 'idx_customers_pppoe_username', 'pppoe_username');
+      await addIndexIfNotExist('customers', 'idx_customers_technician_id', 'technician_id');
+      await addIndexIfNotExist('customers', 'idx_customers_router_id', 'router_id');
+
       await addIndexIfNotExist('invoices', 'idx_inv_cust', 'customer_id');
       await addIndexIfNotExist('invoices', 'idx_inv_status', 'status');
       await addIndexIfNotExist('invoices', 'idx_inv_due', 'due_date');
       await addIndexIfNotExist('invoices', 'idx_inv_paid', 'paid_at');
+      // New composite indexes from migration
+      await addIndexIfNotExist('invoices', 'idx_invoices_customer_due_status', 'customer_id, due_date, status');
+      await addIndexIfNotExist('invoices', 'idx_invoices_due_date_status', 'due_date, status');
+      await addIndexIfNotExist('invoices', 'idx_invoices_id_status', 'id, status');
+
       await addIndexIfNotExist('pppoe_session_state', 'idx_pppoe_user', 'pppoe_username');
       await addIndexIfNotExist('pppoe_session_state', 'idx_pppoe_online', 'is_online');
+
+      // Additional indexes from migration
+      await addIndexIfNotExist('routers', 'idx_routers_ip_address', 'ip_address');
+      await addIndexIfNotExist('payments', 'idx_payments_invoice_id', 'invoice_id');
+      await addIndexIfNotExist('payments', 'idx_payments_customer_paid', 'customer_id, paid_at');
+      await addIndexIfNotExist('activity_log', 'idx_activity_log_user_created', 'user_id, created_at');
+      await addIndexIfNotExist('activity_log', 'idx_activity_log_ip_created', 'ip_address, created_at');
+      await addIndexIfNotExist('packages', 'idx_packages_is_active', 'is_active');
+      await addIndexIfNotExist('tickets', 'idx_tickets_customer_status', 'customer_id, status');
+      await addIndexIfNotExist('tickets', 'idx_tickets_technician_status', 'technician_id, status');
 
     } catch (e) {
       console.error("[DB Init Error]", e);
@@ -803,15 +868,15 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
 
   const acsRoutes = require('./routes/acs');
   acsRoutes.setPool(pool);
-  app.use('/acs', requireAdmin, acsRoutes);
+  app.use('/acs', requireAdmin, apiLimiter, acsRoutes);
 
   const pluginRoutes = require('./routes/plugins');
   pluginRoutes.setPool(pool);
-  app.use('/plugins', requireAdmin, pluginRoutes);
+  app.use('/plugins', requireAdmin, apiLimiter, pluginRoutes);
 
   const oltRoutes = require('./routes/olt');
   oltRoutes.setPool(pool);
-  app.use('/olt', requireAdmin, oltRoutes);
+  app.use('/olt', requireAdmin, apiLimiter, oltRoutes);
 
   app.get('/technician', requireRole('technician'), async (req, res) => {
     try {
@@ -953,7 +1018,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   });
 
   // API to fetch real-time ONU Signal (RX Power) from OLT
-  app.get('/api/onu-info', requireAuth, async (req, res) => {
+  app.get('/api/onu-info', requireAuth, apiLimiter, async (req, res) => {
     const { olt_id, index } = req.query;
     if (!olt_id || !index) return res.json({ success: false, message: 'OLT ID and Index required' });
 
@@ -967,7 +1032,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     }
   });
 
-  app.post('/technician/api/installation-done/:id', requireRole('technician'), async (req, res) => {
+  app.post('/technician/api/installation-done/:id', requireRole('technician'), apiLimiter, async (req, res) => {
     try {
       await pool.query("UPDATE customers SET installation_status = 'completed' WHERE id = ? AND technician_id = ?", [req.params.id, req.session.userId]);
       res.json({ success: true, message: 'Instalasi ditandai sebagai selesai' });
@@ -977,7 +1042,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   });
 
   // API to fetch active PPPoE connections from all routers that are NOT in the database
-  app.get('/api/mikrotik/active-pppoe-unlinked', requireAdmin, async (req, res) => {
+  app.get('/api/mikrotik/active-pppoe-unlinked', requireAdmin, apiLimiter, async (req, res) => {
     try {
       const [routers] = await pool.query("SELECT * FROM routers WHERE status = 'active'");
       if (routers.length === 0) return res.json({ success: false, message: 'No active routers' });
@@ -1034,7 +1099,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   });
 
   // POST /sales/generate-voucher
-  app.post('/sales/generate-voucher', requireRole('sales'), async (req, res) => {
+  app.post('/sales/generate-voucher', requireRole('sales'), apiLimiter, async (req, res) => {
     try {
       const { package_id } = req.body;
       const [pkgRows] = await pool.query('SELECT * FROM packages WHERE id = ? AND type = "hotspot"', [package_id]);
@@ -1066,7 +1131,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
 
   const mapRouter = require('./routes/map');
   mapRouter.setPool(pool);
-  app.use('/map', requireAdmin, mapRouter);
+  app.use('/map', requireAdmin, apiLimiter, mapRouter);
 
   app.get('/map', requireAdmin, async (req, res) => {
     const [customers] = await pool.query(`
@@ -1112,7 +1177,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   let _trafficCache = null;
   let _trafficCacheTime = 0;
 
-  app.get('/api/mikrotik/traffic', requireAdmin, async (req, res) => {
+  app.get('/api/mikrotik/traffic', requireAdmin, apiLimiter, async (req, res) => {
     try {
       const now = Date.now();
       const { interface: iface, router: routerId } = req.query;
@@ -1164,7 +1229,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
 
 
 
-  app.get('/api/mikrotik/interfaces', requireAdmin, async (req, res) => {
+  app.get('/api/mikrotik/interfaces', requireAdmin, apiLimiter, async (req, res) => {
     try {
       const { router: routerId } = req.query;
       if (!routerId) return res.status(400).json({ success: false, message: 'Router ID required' });
@@ -1185,7 +1250,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     }
   });
 
-  app.get('/api/mikrotik/monitor/system', requireAdmin, async (req, res) => {
+  app.get('/api/mikrotik/monitor/system', requireAdmin, apiLimiter, async (req, res) => {
     try {
       const { router: routerId } = req.query;
       if (!routerId) return res.status(400).json({ success: false, message: 'Router ID required' });
@@ -1221,7 +1286,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
 
   const hotspotRoutes = require('./routes/hotspot');
   hotspotRoutes.setPool(pool);
-  app.use('/hotspot', requireAdmin, hotspotRoutes);
+  app.use('/hotspot', requireAdmin, apiLimiter, hotspotRoutes);
   app.use('/vouchers', (req, res) => res.redirect('/hotspot/vouchers'));
 
   app.get('/login', (req, res) => {
@@ -1229,7 +1294,8 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     res.render('login', { error: null });
   });
 
-  app.post('/login', async (req, res) => {
+  // Apply stricter rate limiter to login POST
+  app.post('/login', authLimiter, async (req, res) => {
     const { username, password } = req.body;
     try {
       const [rows] = await pool.query('SELECT * FROM users WHERE username = ?', [username]);
@@ -1332,19 +1398,19 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   // Register Routes
   const customersRouter = require('./routes/customers');
   customersRouter.setPool(pool);
-  app.use('/customers', requireAuth, customersRouter);
+  app.use('/customers', requireAuth, apiLimiter, customersRouter);
 
   const billingRouter = require('./routes/billing');
   billingRouter.setPool(pool);
-  app.use('/billing', requireAdmin, billingRouter);
+  app.use('/billing', requireAdmin, apiLimiter, billingRouter);
 
   const mikrotikRouter = require('./routes/mikrotik');
   mikrotikRouter.setPool(pool);
-  app.use('/mikrotik', requireAdmin, mikrotikRouter);
+  app.use('/mikrotik', requireAdmin, apiLimiter, mikrotikRouter);
 
   const settingsRouter = require('./routes/settings');
   settingsRouter.setPool(pool);
-  app.use('/settings', requireAdmin, settingsRouter);
+  app.use('/settings', requireAdmin, apiLimiter, settingsRouter);
 
   // Isolir Public Route
   app.get('/isolir', async (req, res) => {
@@ -1364,7 +1430,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     }
   });
 
-  app.get('/api/check-bill', async (req, res) => {
+  app.get('/api/check-bill', apiLimiter, async (req, res) => {
     try {
       const cid = req.query.id;
       if (!cid) return res.json({ success: false, message: 'ID pelanggan tidak boleh kosong.' });
@@ -1404,23 +1470,23 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
 
   const portalRoutes = require('./routes/portal');
   portalRoutes.setPool(pool);
-  app.use('/portal', portalRoutes);
+  app.use('/portal', portalLimiter, portalRoutes);
 
   const logsRouter = require('./routes/logs');
   logsRouter.setPool(pool);
-  app.use('/logs', requireAdmin, logsRouter);
+  app.use('/logs', requireAdmin, apiLimiter, logsRouter);
 
   const packagesRouter = require('./routes/packages');
   packagesRouter.setPool(pool);
-  app.use('/packages', requireAdmin, packagesRouter);
+  app.use('/packages', requireAdmin, apiLimiter, packagesRouter);
 
   const ticketsRouter = require('./routes/tickets');
   ticketsRouter.setPool(pool);
-  app.use('/tickets', requireAuth, ticketsRouter);
+  app.use('/tickets', requireAuth, apiLimiter, ticketsRouter);
 
   const inventoryRouter = require('./routes/inventory');
   inventoryRouter.setPool(pool);
-  app.use('/inventory', requireAdmin, inventoryRouter);
+  app.use('/inventory', requireAdmin, apiLimiter, inventoryRouter);
 
   // --- DYNAMIC PLUGIN LOADER ---
   const pluginDir = path.resolve(__dirname, 'plugins');
@@ -1986,25 +2052,60 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   app.post('/api/system/update', requireAdmin, async (req, res) => {
     const simpleGit = require('simple-git');
     const git = simpleGit(__dirname);
+    const { exec } = require('child_process');
+    const { promisify } = require('util');
+    const execAsync = promisify(exec);
+    const fs = require('fs');
+    const path = require('path');
+
     try {
       // Force reset local changes if any, then pull (to ensure smooth update on server)
-      // await git.reset('hard'); 
+      // await git.reset('hard');
+      console.log('[Update] Pulling latest changes from GitHub...');
       await git.pull('origin', 'main');
+      console.log('[Update] Git pull completed successfully');
 
-      const { exec } = require('child_process');
-      exec('npm install', (error, stdout, stderr) => {
-        if (error) {
-          console.error(`npm install error: ${error}`);
-          return res.status(500).json({ success: false, message: "Update pulled, but npm install failed. Please run manually." });
+      // Run npm install
+      console.log('[Update] Running npm install...');
+      const { stdout: npmOut, stderr: npmErr } = await execAsync('npm install', { timeout: 120000 });
+      if (npmErr) console.warn('[Update] npm install stderr:', npmErr);
+      console.log('[Update] npm install completed');
+
+      // Run database migrations
+      console.log('[Update] Running database migrations...');
+      try {
+        // Run the add_indexes.sql migration
+        const migrationPath = path.join(__dirname, 'migrations', 'add_indexes.sql');
+        if (fs.existsSync(migrationPath)) {
+          const migrationSql = fs.readFileSync(migrationPath, 'utf8');
+          // Split by semicolon and execute each statement
+          const statements = migrationSql
+            .split(';')
+            .map(s => s.trim())
+            .filter(s => s.length > 0 && !s.startsWith('--'));
+
+          for (const stmt of statements) {
+            if (stmt.trim()) {
+              await pool.query(stmt);
+              console.log('[Update] Executed migration statement:', stmt.substring(0, 60) + '...');
+            }
+          }
+          console.log('[Update] Database migrations completed successfully');
+        } else {
+          console.log('[Update] No migration file found at', migrationPath);
         }
-        res.json({ success: true, message: "Aplikasi berhasil diperbarui. Server akan restart dalam 3 detik." });
+      } catch (migrationErr) {
+        console.error('[Update] Migration error (non-fatal):', migrationErr.message);
+        // Don't fail the update for migration errors - indexes may already exist
+      }
 
-        // Use PM2 to restart if available, otherwise just exit and let nodemon/pm2 handle it
-        setTimeout(() => {
-          console.log("Restarting for update...");
-          process.exit(0);
-        }, 3000);
-      });
+      res.json({ success: true, message: "Aplikasi berhasil diperbarui. Server akan restart dalam 3 detik." });
+
+      // Use PM2 to restart if available, otherwise just exit and let nodemon/pm2 handle it
+      setTimeout(() => {
+        console.log("Restarting for update...");
+        process.exit(0);
+      }, 3000);
     } catch (e) {
       console.error('Update Error:', e.message);
       res.status(500).json({ success: false, message: "Gagal menarik update: " + e.message });

@@ -4,6 +4,7 @@ const mikrotik = require('../helpers/mikrotik');
 const { notifyIsolation, notifyPaymentReceived, notifyTechnicianNewCustomer, notifyInvoiceCreated } = require('../helpers/notification');
 const { logActivity } = require('../helpers/logger');
 const { isolateCustomer, unisolateCustomer } = require('../helpers/customer_status');
+const { processPaymentSuccess, generateRollingInvoice } = require('../helpers/billing');
 let pool;
 
 router.setPool = (dbPool) => { pool = dbPool; };
@@ -60,7 +61,7 @@ router.get('/', requireAdmin, async (req, res) => {
             [technicians],
             [activeDbSessions]
         ] = await Promise.all([
-            pool.query(`SELECT c.*, p.name as package_name, p.price as package_price, r.name as router_name FROM customers c LEFT JOIN packages p ON c.package_id = p.id LEFT JOIN routers r ON c.router_id = r.id ${whereClause} ORDER BY c.created_at DESC LIMIT ${perPage} OFFSET ${offset}`, params),
+            pool.query(`SELECT c.*, p.name as package_name, p.price as package_price, r.name as router_name FROM customers c LEFT JOIN packages p ON c.package_id = p.id LEFT JOIN routers r ON c.router_id = r.id ${whereClause} ORDER BY c.created_at DESC LIMIT ? OFFSET ?`, [...params, perPage, offset]),
             pool.query(`SELECT COUNT(*) as total FROM customers c ${whereClause}`, params),
             pool.query(`SELECT COUNT(*) as totalCount, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as activeCount, SUM(CASE WHEN status = 'isolated' THEN 1 ELSE 0 END) as isolatedCount FROM customers`),
             pool.query('SELECT * FROM packages ORDER BY name ASC'),
@@ -117,13 +118,13 @@ router.post('/', requireAdminOrSales, async (req, res) => {
         let invAmount = 0;
         let invDesc = 'Tagihan Pertama';
         let dueDate = '';
-        
+
         const isolDate = parseInt(isolation_date || 20);
         const today = new Date();
         const currentDay = today.getDate();
         const currentMonth = today.getMonth() + 1;
         const currentYear = today.getFullYear();
-        
+
         let targetMonth = currentMonth;
         let targetYear = currentYear;
         let daysUsed = 0;
@@ -160,13 +161,13 @@ router.post('/', requireAdminOrSales, async (req, res) => {
                     invAmount = packagePrice;
                     invDesc = `Tagihan Full Bulan Pertama`;
                 }
-                
+
                 // Generate the invoice
                 await pool.query(
                     'INSERT INTO invoices (customer_id, package_id, amount, due_date, status, description) VALUES (?, ?, ?, ?, ?, ?)',
                     [newCustomerId, package_id, invAmount, dueDate, 'unpaid', invDesc]
                 );
-                
+
                 // Notify the customer about their first bill
                 try {
                     const cInfo = { name, phone, pppoe_username };
@@ -184,7 +185,7 @@ router.post('/', requireAdminOrSales, async (req, res) => {
             if (routerData) {
                 const [pkgs] = await pool.query('SELECT speed_limit FROM packages WHERE id=?', [package_id]);
                 const profile = pkgs.length > 0 && pkgs[0].speed_limit ? pkgs[0].speed_limit : 'default';
-                
+
                 if (req.app.locals.radiusHelper && routerData.connection_method === 'radius') {
                     await req.app.locals.radiusHelper.addRadiusUser(pppoe_username, pppoe_password || '123456', profile);
                 } else {
@@ -202,7 +203,7 @@ router.post('/', requireAdminOrSales, async (req, res) => {
             const [[pkg]] = await pool.query('SELECT name FROM packages WHERE id = ?', [package_id]);
             if (tech && tech.telegram_id) {
                 await notifyTechnicianNewCustomer(pool, tech, {
-                    name, phone, address, 
+                    name, phone, address,
                     package_name: pkg ? pkg.name : '-',
                     pppoe_username
                 });
@@ -221,15 +222,15 @@ router.put('/:id', requireAdmin, async (req, res) => {
     try {
         let query = 'UPDATE customers SET name=?, email=?, phone=?, address=?, package_id=?, router_id=?, pppoe_username=?, isolation_date=?, billing_method=?, lat=?, lng=?, odp_id=?, technician_id=?, updated_at=NOW()';
         let values = [name, email || null, phone, address, package_id || null, router_id || null, pppoe_username, isolation_date || 20, billing_method || 'fixed', lat || null, lng || null, odp_id || null, technician_id || null];
-        
+
         if (pppoe_password) {
             query += ', pppoe_password=?';
             values.push(pppoe_password);
         }
-        
+
         query += ' WHERE id=?';
         values.push(req.params.id);
-        
+
         await pool.query(query, values);
         await logActivity(pool, req.session.role || 'system', req.session.userId, req.session.username, 'Edit Customer', req.ip, `Updated customer ID: ${req.params.id} (${name})`);
         res.json({ success: true, message: 'Customer berhasil diperbarui' });
@@ -297,8 +298,8 @@ router.get('/:id/pay', requireAdmin, async (req, res) => {
     try {
         const year = parseInt(req.query.year) || new Date().getFullYear();
         const [[customer]] = await pool.query(
-            `SELECT c.*, p.name as package_name, p.price as package_price 
-             FROM customers c LEFT JOIN packages p ON c.package_id = p.id 
+            `SELECT c.*, p.name as package_name, p.price as package_price
+             FROM customers c LEFT JOIN packages p ON c.package_id = p.id
              WHERE c.id = ?`, [req.params.id]
         );
         if (!customer) return res.redirect('/customers');
@@ -339,7 +340,7 @@ router.post('/:id/pay', requireAdmin, async (req, res) => {
         for (const m of months) {
             const day = customer.isolation_date || 20;
             const dueDate = `${year}-${String(m).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-            
+
             const [[existing]] = await pool.query(
                 "SELECT id FROM invoices WHERE customer_id=? AND MONTH(due_date)=? AND YEAR(due_date)=? AND status='unpaid'",
                 [req.params.id, m, year]
@@ -366,44 +367,8 @@ router.post('/:id/pay', requireAdmin, async (req, res) => {
         if (customer) {
             await notifyPaymentReceived(pool, customer, totalAmount);
 
-            // --- Rolling Billing Logic ---
-            const today = new Date();
-            const currentDay = today.getDate();
-            let billingMethod = customer.billing_method || 'fixed';
-
-            // Auto-switch to rolling if paid on/after 25th
-            if (currentDay >= 25) {
-                billingMethod = 'rolling';
-                await pool.query("UPDATE customers SET billing_method='rolling' WHERE id=?", [customer.id]);
-            }
-
-            // If rolling, generate next invoice due in 30 days
-            if (billingMethod === 'rolling') {
-                const nextDue = new Date();
-                nextDue.setDate(nextDue.getDate() + 30);
-                const nextDueStr = nextDue.toISOString().split('T')[0];
-                
-                const [[exists]] = await pool.query('SELECT id FROM invoices WHERE customer_id=? AND due_date=?', [customer.id, nextDueStr]);
-                if (!exists) {
-                    // Ambil data pelanggan terbaru setelah unisolate
-                    const [[freshCust]] = await pool.query('SELECT package_id FROM customers WHERE id=?', [customer.id]);
-                    const targetPkgId = freshCust?.package_id || customer.package_id;
-
-                    const [pkg] = await pool.query('SELECT price FROM packages WHERE id=?', [targetPkgId]);
-                    let amount = pkg[0] && pkg[0].price !== null && pkg[0].price !== undefined ? parseFloat(pkg[0].price) : 0;
-
-                    // Fallback jika paket tidak ditemukan atau bernilai 0
-                    if (amount <= 0 && customer.package_price && parseFloat(customer.package_price) > 0) {
-                        amount = parseFloat(customer.package_price);
-                    }
-                    if (amount <= 0 && totalAmount && parseFloat(totalAmount) > 0 && count > 0) {
-                        amount = Math.round(parseFloat(totalAmount) / count);
-                    }
-
-                    await pool.query('INSERT INTO invoices (customer_id, package_id, amount, due_date, status, description) VALUES (?, ?, ?, ?, ?, ?)', 
-                        [customer.id, targetPkgId, amount, nextDueStr, 'unpaid', 'Tagihan Rolling 30 Hari']);
-                }
-            }
+            // Use shared rolling billing logic
+            await generateRollingInvoice(pool, customer, req.app.locals, { amount: totalAmount }, req.session, req.ip);
         }
 
         res.json({ success: true, message: `Pembayaran ${count} bulan berhasil diproses. Pelanggan diaktifkan kembali.` });

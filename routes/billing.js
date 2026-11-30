@@ -4,6 +4,7 @@ const mikrotik = require('../helpers/mikrotik');
 const { notifyInvoiceCreated, notifyPaymentReceived, notifyIsolation } = require('../helpers/notification');
 const { logActivity } = require('../helpers/logger');
 const { isolateCustomer, unisolateCustomer } = require('../helpers/customer_status');
+const { processPaymentSuccess, generateBulkInvoices, runAutoIsolation } = require('../helpers/billing');
 let pool;
 
 router.setPool = (dbPool) => { pool = dbPool; };
@@ -33,7 +34,7 @@ router.get('/', async (req, res) => {
             [[statsRow]],
             [customers]
         ] = await Promise.all([
-            activePool.query(`SELECT i.*, c.name as customer_name, c.phone as customer_phone, c.pppoe_username, c.status as customer_status, p.name as package_name FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id LEFT JOIN packages p ON i.package_id = p.id ${whereClause} ORDER BY i.created_at DESC LIMIT ${perPage} OFFSET ${offset}`, params),
+            activePool.query(`SELECT i.*, c.name as customer_name, c.phone as customer_phone, c.pppoe_username, c.status as customer_status, p.name as package_name FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id LEFT JOIN packages p ON i.package_id = p.id ${whereClause} ORDER BY i.created_at DESC LIMIT ? OFFSET ?`, [...params, perPage, offset]),
             activePool.query(`SELECT COUNT(*) as total FROM invoices i LEFT JOIN customers c ON i.customer_id = c.id ${whereClause}`, params),
             activePool.query(`SELECT SUM(CASE WHEN status='paid' THEN 1 ELSE 0 END) as paid, SUM(CASE WHEN status='unpaid' THEN 1 ELSE 0 END) as unpaid, SUM(CASE WHEN status='unpaid' AND due_date < CURDATE() THEN 1 ELSE 0 END) as overdue, COALESCE(SUM(CASE WHEN status='paid' AND MONTH(paid_at)=MONTH(NOW()) AND YEAR(paid_at)=YEAR(NOW()) THEN amount ELSE 0 END), 0) as totalRevenue FROM invoices`),
             activePool.query("SELECT id, name, pppoe_username FROM customers ORDER BY name ASC")
@@ -84,40 +85,8 @@ router.post('/api/create', async (req, res) => {
 // POST - Generate bulk for all active customers this month + send WA
 router.post('/api/generate-bulk', async (req, res) => {
     try {
-        const [customers] = await pool.query(`SELECT c.*, p.price as package_price FROM customers c LEFT JOIN packages p ON c.package_id = p.id WHERE c.status = 'active' AND (c.billing_method IS NULL OR c.billing_method = 'fixed')`);
-        let created = 0;
-        const month = new Date().getMonth() + 1;
-        const year = new Date().getFullYear();
-        const { getSettings } = require('../helpers/notification');
-        const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
-        const waLimit = parseInt(s.wa_limit) || 50;
-        const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
-        let sentCount = 0;
-
-        for (const c of customers) {
-            const [[exists]] = await pool.query('SELECT id FROM invoices WHERE customer_id=? AND MONTH(due_date)=? AND YEAR(due_date)=?', [c.id, month, year]);
-            if (!exists) {
-                const day = c.isolation_date || 20;
-                const dueDate = `${year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-                await pool.query('INSERT INTO invoices (customer_id, package_id, amount, due_date, status) VALUES (?, ?, ?, ?, ?)', [c.id, c.package_id, c.package_price || 0, dueDate, 'unpaid']);
-                created++;
-                
-                // Send WA notification only if within limit, but always notify Telegram
-                const canSendWA = sentCount < waLimit;
-                await notifyInvoiceCreated(pool, c, c.package_price || 0, dueDate, { wa: canSendWA, tg: true });
-                if (canSendWA) {
-                    sentCount++;
-                    if (sentCount < waLimit && sentCount < customers.length) {
-                        await new Promise(r => setTimeout(r, waDelay));
-                    } else {
-                        await new Promise(r => setTimeout(r, 500)); // Delay to avoid Telegram API rate limit
-                    }
-                } else {
-                    await new Promise(r => setTimeout(r, 500)); // Delay to avoid Telegram API rate limit
-                }
-            }
-        }
-        res.json({ success: true, message: `${created} invoice berhasil di-generate dan notifikasi WA dikirim dengan jeda.` });
+        const result = await generateBulkInvoices(pool, req.session, req.ip);
+        res.json(result);
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -126,60 +95,8 @@ router.post('/api/generate-bulk', async (req, res) => {
 // POST - Pay invoice (also unisolate customer + MikroTik + WA)
 router.post('/api/:id/pay', async (req, res) => {
     try {
-        const [[inv]] = await pool.query('SELECT * FROM invoices WHERE id=?', [req.params.id]);
-        if (!inv) return res.status(404).json({ success: false, message: 'Invoice tidak ditemukan' });
-
-        await pool.query("UPDATE invoices SET status='paid', paid_at=NOW(), payment_method=? WHERE id=?", [req.body.payment_method || 'Manual', req.params.id]);
-
-        // Auto-unisolate customer + restore on MikroTik/RADIUS
-        const [[cust]] = await pool.query("SELECT * FROM customers WHERE id=?", [inv.customer_id]);
-        if (cust && cust.status === 'isolated') {
-            await unisolateCustomer(pool, inv.customer_id, req.app.locals);
-        }
-
-        // Send WA notification
-        if (cust) {
-            await notifyPaymentReceived(pool, cust, inv.amount);
-
-            // --- Rolling Billing Logic ---
-            const today = new Date();
-            const currentDay = today.getDate();
-            let billingMethod = cust.billing_method || 'fixed';
-
-            // Auto-switch to rolling if paid on/after 25th
-            if (currentDay >= 25) {
-                billingMethod = 'rolling';
-                await pool.query("UPDATE customers SET billing_method='rolling' WHERE id=?", [cust.id]);
-            }
-
-            // If rolling, generate next invoice due in 30 days
-            if (billingMethod === 'rolling') {
-                const nextDue = new Date();
-                nextDue.setDate(nextDue.getDate() + 30);
-                const nextDueStr = nextDue.toISOString().split('T')[0];
-                
-                const [[exists]] = await pool.query('SELECT id FROM invoices WHERE customer_id=? AND due_date=?', [cust.id, nextDueStr]);
-                if (!exists) {
-                    // Ambil data pelanggan terbaru setelah unisolate (pastikan package_id asli/bukan isolir)
-                    const [[freshCust]] = await pool.query('SELECT package_id FROM customers WHERE id=?', [cust.id]);
-                    const targetPkgId = freshCust?.package_id || cust.package_id;
-
-                    const [pkg] = await pool.query('SELECT price FROM packages WHERE id=?', [targetPkgId]);
-                    let amount = pkg[0] && pkg[0].price !== null && pkg[0].price !== undefined ? parseFloat(pkg[0].price) : 0;
-                    
-                    // Fallback jika paket tidak ditemukan atau bernilai 0: ambil nominal dari tagihan sebelumnya
-                    if (amount <= 0 && inv.amount && parseFloat(inv.amount) > 0) {
-                        amount = parseFloat(inv.amount);
-                    }
-
-                    await pool.query('INSERT INTO invoices (customer_id, package_id, amount, due_date, status, description) VALUES (?, ?, ?, ?, ?, ?)', 
-                        [cust.id, targetPkgId, amount, nextDueStr, 'unpaid', 'Tagihan Rolling 30 Hari']);
-                }
-            }
-        }
-
-        await logActivity(pool, req.session.role || 'system', req.session.userId, req.session.username, 'Manual Payment', req.ip, `Marked invoice ID: ${req.params.id} as paid manually`);
-        res.json({ success: true, message: 'Invoice lunas & pelanggan diaktifkan' });
+        const result = await processPaymentSuccess(pool, req.params.id, req.body.payment_method || 'Manual', req.app.locals, req.session, req.ip);
+        res.json(result);
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -190,7 +107,7 @@ router.post('/api/:id/unisolate', async (req, res) => {
     try {
         const [[inv]] = await pool.query('SELECT * FROM invoices WHERE id=?', [req.params.id]);
         if (!inv) return res.status(404).json({ success: false, message: 'Invoice tidak ditemukan' });
-        
+
         await unisolateCustomer(pool, inv.customer_id, req.app.locals);
         res.json({ success: true, message: 'Pelanggan berhasil dibuka isolirnya (tagihan tetap belum lunas)' });
     } catch (e) {
@@ -264,43 +181,8 @@ router.delete('/api/:id', async (req, res) => {
 // POST - Run auto-isolir manually + MikroTik + WA
 router.post('/api/run-isolir', async (req, res) => {
     try {
-        const [overdueInvoices] = await pool.query(`
-            SELECT DISTINCT i.customer_id 
-            FROM invoices i 
-            WHERE i.status = 'unpaid' AND i.due_date < CURDATE()
-        `);
-
-        const { getSettings } = require('../helpers/notification');
-        const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
-        const waLimit = parseInt(s.wa_limit) || 50;
-        const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
-        let sentCount = 0;
-        let count = 0;
-
-        for (const row of overdueInvoices) {
-            // Check if active before isolating to avoid double-isolating
-            const [[checkCust]] = await pool.query("SELECT status FROM customers WHERE id = ?", [row.customer_id]);
-            if (checkCust && checkCust.status === 'active') {
-                try {
-                    await isolateCustomer(pool, row.customer_id, req.app.locals);
-                    count++;
-                    const [[cust]] = await pool.query("SELECT * FROM customers WHERE id=?", [row.customer_id]);
-                    if (cust) {
-                        const canSendWA = sentCount < waLimit;
-                        await notifyIsolation(pool, cust, { wa: canSendWA, tg: true });
-                        if (canSendWA) {
-                            sentCount++;
-                            await new Promise(r => setTimeout(r, waDelay));
-                        } else {
-                            await new Promise(r => setTimeout(r, 500)); // Delay to avoid Telegram API rate limit
-                        }
-                    }
-                } catch (err) {
-                    console.error(`[Auto-Isolir API] Gagal isolir pelanggan #${row.customer_id}:`, err.message);
-                }
-            }
-        }
-        res.json({ success: true, message: `Auto-isolir selesai. ${count} pelanggan baru diisolir dan dikirimi WA.` });
+        const result = await runAutoIsolation(pool, req.app.locals, req.session, req.ip);
+        res.json(result);
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -311,8 +193,8 @@ router.post('/api/send-reminders', async (req, res) => {
     try {
         const { notifyReminder } = require('../helpers/notification');
         const [unpaidInvoices] = await pool.query(`
-            SELECT i.*, c.name, c.phone FROM invoices i 
-            JOIN customers c ON i.customer_id = c.id 
+            SELECT i.*, c.name, c.phone FROM invoices i
+            JOIN customers c ON i.customer_id = c.id
             WHERE i.status = 'unpaid' AND c.phone IS NOT NULL AND c.phone != ''
             ORDER BY i.due_date ASC
         `);

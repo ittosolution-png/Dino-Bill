@@ -10,6 +10,7 @@ const axios = require('axios');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { notifyPaymentProofUploaded } = require('../helpers/notification');
 const { logActivity } = require('../helpers/logger');
 let pool;
@@ -46,6 +47,31 @@ const upload = multer({
 
 router.setPool = (dbPool) => { pool = dbPool; };
 
+// CSRF token generation & validation middleware
+function generateCsrfToken(req) {
+    if (!req.session.csrfToken) {
+        req.session.csrfToken = crypto.randomBytes(32).toString('hex');
+    }
+    return req.session.csrfToken;
+}
+
+function validateCsrfToken(req, res, next) {
+    // Skip for GET requests
+    if (req.method === 'GET') return next();
+
+    const token = req.body._csrf || req.headers['x-csrf-token'] || req.query._csrf;
+    if (!token || token !== req.session.csrfToken) {
+        return res.status(403).json({ success: false, message: 'Invalid CSRF token' });
+    }
+    next();
+}
+
+// Apply CSRF validation to all POST/PUT/DELETE routes
+router.use((req, res, next) => {
+    res.locals.csrfToken = generateCsrfToken(req);
+    next();
+});
+
 // Middleware for Portal Auth
 const requirePortalAuth = (req, res, next) => {
     if (!req.session.customerId) {
@@ -61,24 +87,44 @@ router.get('/login', async (req, res) => {
         const [rows] = await pool.query("SELECT setting_key, setting_value FROM settings");
         const settings = {};
         rows.forEach(r => settings[r.setting_key] = r.setting_value);
-        res.render('portal_login', { error: null, settings });
+        res.render('portal_login', { error: null, settings, csrfToken: generateCsrfToken(req) });
     } catch (e) {
-        res.render('portal_login', { error: null, settings: {} });
+        res.render('portal_login', { error: null, settings: {}, csrfToken: generateCsrfToken(req) });
     }
 });
 
 // POST /portal/login
-router.post('/login', async (req, res) => {
+router.post('/login', validateCsrfToken, async (req, res) => {
     const { username, password } = req.body;
+
+    // Basic input validation
+    if (!username || !password) {
+        const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
+        const settings = {};
+        settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
+        return res.render('portal_login', { error: 'Username dan password wajib diisi', settings, csrfToken: generateCsrfToken(req) });
+    }
+
     try {
         const [rows] = await pool.query('SELECT * FROM customers WHERE pppoe_username = ? OR phone = ?', [username, username]);
         if (rows.length > 0) {
             const customer = rows[0];
-            // Default password is '1234' if portal_password is not set
-            const validPass = customer.portal_password ? 
-                await bcrypt.compare(password, customer.portal_password) : 
-                (password === '1234');
-            
+
+            // SECURITY FIX: No hardcoded default password
+            // If portal_password is not set, require admin to set it first
+            if (!customer.portal_password) {
+                const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
+                const settings = {};
+                settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
+                return res.render('portal_login', {
+                    error: 'Password portal belum diatur. Silakan hubungi admin untuk mengatur password pertama kali.',
+                    settings,
+                    csrfToken: generateCsrfToken(req)
+                });
+            }
+
+            const validPass = await bcrypt.compare(password, customer.portal_password);
+
             if (validPass) {
                 req.session.customerId = customer.id;
                 req.session.customerName = customer.name;
@@ -86,20 +132,20 @@ router.post('/login', async (req, res) => {
                 return res.redirect('/portal');
             }
         }
-        
+
         // Load settings to re-render login page
         const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
         const settings = {};
         settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
-        
-        res.render('portal_login', { error: 'Username atau Password salah', settings });
+
+        res.render('portal_login', { error: 'Username atau Password salah', settings, csrfToken: generateCsrfToken(req) });
     } catch (err) {
         let settings = {};
         try {
             const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
             settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
         } catch(e) {}
-        res.render('portal_login', { error: 'Terjadi kesalahan sistem', settings });
+        res.render('portal_login', { error: 'Terjadi kesalahan sistem', settings, csrfToken: generateCsrfToken(req) });
     }
 });
 
@@ -107,16 +153,16 @@ router.post('/login', async (req, res) => {
 router.get('/', requirePortalAuth, async (req, res) => {
     try {
         const [[customer]] = await pool.query(`
-            SELECT c.*, p.name as package_name, p.price as package_price 
-            FROM customers c 
-            LEFT JOIN packages p ON c.package_id = p.id 
+            SELECT c.*, p.name as package_name, p.price as package_price
+            FROM customers c
+            LEFT JOIN packages p ON c.package_id = p.id
             WHERE c.id = ?`, [req.session.customerId]);
-        
+
         if (!customer) {
             req.session.customerId = null;
             return res.redirect('/portal/login');
         }
-        
+
         const [invoiceRows] = await pool.query('SELECT * FROM invoices WHERE customer_id = ? ORDER BY created_at DESC LIMIT 10', [req.session.customerId]);
         const invoices = invoiceRows;
 
@@ -130,7 +176,7 @@ router.get('/', requirePortalAuth, async (req, res) => {
         const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
         const settings = {};
         settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
-        
+
         const paymentGateway = settings.payment_gateway || 'manual';
         const company = {
             company_name: settings.company_name || 'Dino-Net',
@@ -148,9 +194,9 @@ router.get('/', requirePortalAuth, async (req, res) => {
             activeAds = ads;
         }
 
-        res.render('portal_dashboard', { 
+        res.render('portal_dashboard', {
             user: req.session, customer, invoices, unpaidCount, unpaidTotal,
-            paymentGateway, company, activeAds
+            paymentGateway, company, activeAds, csrfToken: generateCsrfToken(req)
         });
     } catch (err) {
         console.error("PORTAL ERROR:", err);
@@ -159,7 +205,7 @@ router.get('/', requirePortalAuth, async (req, res) => {
 });
 
 // POST /portal/pay/:invoiceId — Create gateway payment
-router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
+router.post('/pay/:invoiceId', requirePortalAuth, validateCsrfToken, async (req, res) => {
     try {
         const [[inv]] = await pool.query('SELECT * FROM invoices WHERE id = ? AND customer_id = ?', [req.params.invoiceId, req.session.customerId]);
         if (!inv) return res.json({ success: false, message: 'Invoice tidak ditemukan' });
@@ -168,8 +214,19 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
         const [[customer]] = await pool.query('SELECT * FROM customers WHERE id = ?', [req.session.customerId]);
         const [settingsRows] = await pool.query("SELECT setting_value FROM settings WHERE setting_key = 'payment_gateway'");
         const gateway = settingsRows[0] ? settingsRows[0].setting_value : 'manual';
-        
+
+        // Validate amount
+        const amount = parseInt(inv.amount);
+        if (isNaN(amount) || amount <= 0) {
+            return res.json({ success: false, message: 'Jumlah tagihan tidak valid' });
+        }
+
+        // Validate method
         const method = req.body.method || '';
+        if (method && typeof method !== 'string') {
+            return res.json({ success: false, message: 'Metode pembayaran tidak valid' });
+        }
+
         const merchantRef = `INV-${inv.id}-${Date.now()}`;
         const host = req.get('host');
         const protocol = req.protocol;
@@ -180,7 +237,7 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
             result = await tripay.createTransaction(pool, {
                 method: method || 'QRIS',
                 merchantRef,
-                amount: parseInt(inv.amount),
+                amount,
                 customerName: customer.name,
                 customerPhone: customer.phone || '',
                 customerEmail: customer.email || 'customer@dino.net',
@@ -190,7 +247,7 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
         } else if (gateway === 'midtrans') {
             result = await midtrans.createTransaction(pool, {
                 merchantRef,
-                amount: parseInt(inv.amount),
+                amount,
                 customerName: customer.name,
                 customerPhone: customer.phone || '',
                 customerEmail: customer.email || 'customer@dino.net'
@@ -198,7 +255,7 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
         } else if (gateway === 'flip') {
             result = await flip.createTransaction(pool, {
                 merchantRef,
-                amount: parseInt(inv.amount),
+                amount,
                 customerName: customer.name,
                 customerPhone: customer.phone || '',
                 customerEmail: customer.email || 'customer@dino.net',
@@ -207,7 +264,7 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
         } else if (gateway === 'xendit') {
             result = await xendit.createTransaction(pool, {
                 merchantRef,
-                amount: parseInt(inv.amount),
+                amount,
                 customerName: customer.name,
                 customerPhone: customer.phone || '',
                 customerEmail: customer.email || 'customer@dino.net',
@@ -216,7 +273,7 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
         } else if (gateway === 'duitku') {
             result = await duitku.createTransaction(pool, {
                 merchantRef,
-                amount: parseInt(inv.amount),
+                amount,
                 customerName: customer.name,
                 customerPhone: customer.phone || '',
                 customerEmail: customer.email || 'customer@dino.net',
@@ -238,17 +295,29 @@ router.post('/pay/:invoiceId', requirePortalAuth, async (req, res) => {
 });
 
 // POST /portal/change-password
-router.post('/change-password', requirePortalAuth, async (req, res) => {
+router.post('/change-password', requirePortalAuth, validateCsrfToken, async (req, res) => {
     const { current_password, new_password } = req.body;
+
+    // Input validation
+    if (!current_password || !new_password) {
+        return res.json({ success: false, message: 'Password lama dan baru wajib diisi' });
+    }
+    if (new_password.length < 8) {
+        return res.json({ success: false, message: 'Password baru minimal 8 karakter' });
+    }
+
     try {
         const [[customer]] = await pool.query('SELECT * FROM customers WHERE id=?', [req.session.customerId]);
-        
-        const validPass = customer.portal_password ?
-            await bcrypt.compare(current_password, customer.portal_password) :
-            (current_password === '1234');
-        
+
+        // SECURITY FIX: No hardcoded default password fallback
+        if (!customer.portal_password) {
+            return res.json({ success: false, message: 'Password portal belum diatur. Hubungi admin.' });
+        }
+
+        const validPass = await bcrypt.compare(current_password, customer.portal_password);
+
         if (!validPass) return res.json({ success: false, message: 'Password lama salah' });
-        
+
         const hashed = await bcrypt.hash(new_password, 10);
         await pool.query('UPDATE customers SET portal_password = ? WHERE id = ?', [hashed, req.session.customerId]);
         await logActivity(pool, 'customer', customer.id, customer.name, 'Change Password', req.ip, 'Customer changed portal password');
@@ -259,8 +328,17 @@ router.post('/change-password', requirePortalAuth, async (req, res) => {
 });
 
 // POST /portal/update-profile
-router.post('/update-profile', requirePortalAuth, async (req, res) => {
+router.post('/update-profile', requirePortalAuth, validateCsrfToken, async (req, res) => {
     const { phone, email } = req.body;
+
+    // Basic validation
+    if (phone && !/^[0-9+\-\s]{8,15}$/.test(phone)) {
+        return res.json({ success: false, message: 'Format nomor telepon tidak valid' });
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.json({ success: false, message: 'Format email tidak valid' });
+    }
+
     try {
         await pool.query('UPDATE customers SET phone = ?, email = ? WHERE id = ?', [phone, email, req.session.customerId]);
         res.json({ success: true, message: 'Profil berhasil diperbarui' });
@@ -270,8 +348,17 @@ router.post('/update-profile', requirePortalAuth, async (req, res) => {
 });
 
 // POST /portal/ticket — Create trouble ticket
-router.post('/ticket', requirePortalAuth, async (req, res) => {
+router.post('/ticket', requirePortalAuth, validateCsrfToken, async (req, res) => {
     const { title, description } = req.body;
+
+    // Input validation
+    if (!title || !description) {
+        return res.json({ success: false, message: 'Judul dan deskripsi wajib diisi' });
+    }
+    if (title.length > 100 || description.length > 2000) {
+        return res.json({ success: false, message: 'Judul maksimal 100 karakter, deskripsi maksimal 2000 karakter' });
+    }
+
     try {
         await pool.query(
             'INSERT INTO trouble_tickets (customer_id, title, description, status, priority) VALUES (?, ?, ?, "open", "normal")',
@@ -309,7 +396,7 @@ router.get('/wifi', requirePortalAuth, async (req, res) => {
         // 1. Find device by PPPoE Username
         const findRes = await axios.get(`${s.acs_url}/devices`, {
             ...config,
-            params: { 
+            params: {
                 query: JSON.stringify({ [pppoePath]: customer.pppoe_username }),
                 projection: '_id,InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID,InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey'
             }
@@ -321,8 +408,8 @@ router.get('/wifi', requirePortalAuth, async (req, res) => {
         const getVal = (obj, path) => {
             const parts = path.split('.');
             let curr = obj;
-            for (const p of parts) { 
-                curr = (curr && curr[p]) ? curr[p] : undefined; 
+            for (const p of parts) {
+                curr = (curr && curr[p]) ? curr[p] : undefined;
             }
             return (curr && curr._value) ? curr._value : curr;
         };
@@ -337,8 +424,17 @@ router.get('/wifi', requirePortalAuth, async (req, res) => {
 });
 
 // POST /portal/wifi — Update SSID & Password
-router.post('/wifi', requirePortalAuth, async (req, res) => {
+router.post('/wifi', requirePortalAuth, validateCsrfToken, async (req, res) => {
     const { ssid, password } = req.body;
+
+    // Input validation
+    if (!ssid || ssid.length > 32) {
+        return res.json({ success: false, message: 'SSID wajib diisi dan maksimal 32 karakter' });
+    }
+    if (password && (password.length < 8 || password.length > 63)) {
+        return res.json({ success: false, message: 'Password WiFi minimal 8 karakter, maksimal 63 karakter' });
+    }
+
     try {
         const [[customer]] = await pool.query('SELECT pppoe_username FROM customers WHERE id = ?', [req.session.customerId]);
         const [settingsRows] = await pool.query("SELECT * FROM settings WHERE setting_key IN ('acs_url', 'acs_user', 'acs_pass', 'acs_path_pppoe')");
@@ -359,12 +455,12 @@ router.post('/wifi', requirePortalAuth, async (req, res) => {
 
         // 2. Push a single task to update both SSID and Password
         const deviceId = encodeURIComponent(device._id);
-        const task = { 
-            name: 'setParameterValues', 
+        const task = {
+            name: 'setParameterValues',
             parameterValues: [
                 ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', ssid, 'xsd:string'],
-                ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey', password, 'xsd:string']
-            ] 
+                ['InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey', password || '', 'xsd:string']
+            ]
         };
 
         await axios.post(`${s.acs_url}/devices/${deviceId}/tasks`, task, { ...config, params: { connection_request: '' } });
@@ -386,21 +482,27 @@ router.get('/payment-channels', requirePortalAuth, async (req, res) => {
 });
 
 // POST /portal/upload-proof/:invoiceId
-router.post('/upload-proof/:invoiceId', requirePortalAuth, upload.single('proof'), async (req, res) => {
+router.post('/upload-proof/:invoiceId', requirePortalAuth, validateCsrfToken, upload.single('proof'), async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: 'Tidak ada file bukti yang diunggah' });
         }
-        
+
+        // Validate file
+        const allowedMimes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf'];
+        if (!allowedMimes.includes(req.file.mimetype)) {
+            return res.status(400).json({ success: false, message: 'Tipe file tidak diperbolehkan' });
+        }
+
         // Pastikan invoice milik customer ini
         const [[invoice]] = await pool.query('SELECT * FROM invoices WHERE id = ? AND customer_id = ?', [req.params.invoiceId, req.session.customerId]);
         if (!invoice) {
             return res.status(404).json({ success: false, message: 'Invoice tidak ditemukan' });
         }
-        
+
         const proofUrl = '/uploads/proofs/' + req.file.filename;
         await pool.query('UPDATE invoices SET payment_proof = ? WHERE id = ?', [proofUrl, req.params.invoiceId]);
-        
+
         // Kirim notifikasi Telegram ke Admin
         const [[customer]] = await pool.query('SELECT * FROM customers WHERE id = ?', [req.session.customerId]);
         if (customer) {
@@ -408,7 +510,7 @@ router.post('/upload-proof/:invoiceId', requirePortalAuth, upload.single('proof'
                 console.error('Error sending Telegram notification for payment proof:', err.message);
             });
         }
-        
+
         res.json({ success: true, message: 'Bukti pembayaran berhasil diunggah', proofUrl });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
