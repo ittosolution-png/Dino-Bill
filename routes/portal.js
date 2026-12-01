@@ -11,7 +11,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { notifyPaymentProofUploaded } = require('../helpers/notification');
+const { notifyPaymentProofUploaded, sendWhatsApp } = require('../helpers/notification');
 const { logActivity } = require('../helpers/logger');
 let pool;
 
@@ -47,6 +47,91 @@ const upload = multer({
 
 router.setPool = (dbPool) => { pool = dbPool; };
 
+// Helpers
+async function loadPortalSettings() {
+    const [rows] = await pool.query("SELECT setting_key, setting_value FROM settings");
+    const settings = {};
+    rows.forEach(r => settings[r.setting_key] = r.setting_value);
+    return settings;
+}
+
+function buildPhoneVariants(raw) {
+    const cleaned = String(raw || '').trim();
+    const digits = cleaned.replace(/\D/g, '');
+    const textVariants = new Set();
+    const digitVariants = new Set();
+
+    if (cleaned) textVariants.add(cleaned);
+    if (digits.length >= 8) {
+        digitVariants.add(digits);
+        textVariants.add(digits);
+        if (digits.startsWith('0')) {
+            const noZero = digits.slice(1);
+            digitVariants.add('62' + noZero);
+            textVariants.add('62' + noZero);
+            textVariants.add('+62' + noZero);
+        } else if (digits.startsWith('62')) {
+            const local = '0' + digits.slice(2);
+            digitVariants.add(local);
+            textVariants.add(local);
+            textVariants.add('+' + digits);
+        } else if (digits.startsWith('8')) {
+            digitVariants.add('0' + digits);
+            digitVariants.add('62' + digits);
+            textVariants.add('0' + digits);
+            textVariants.add('62' + digits);
+            textVariants.add('+62' + digits);
+        }
+    }
+
+    return {
+        cleaned,
+        textVariants: Array.from(textVariants),
+        digitVariants: Array.from(digitVariants)
+    };
+}
+
+async function findCustomerByIdentifier(identifier, { phoneOnly = false } = {}) {
+    const { cleaned, textVariants, digitVariants } = buildPhoneVariants(identifier);
+    if (!cleaned) return null;
+    if (phoneOnly && digitVariants.length === 0) return null;
+
+    const conditions = [];
+    const params = [];
+
+    if (!phoneOnly) {
+        conditions.push('pppoe_username = ?');
+        params.push(cleaned);
+    }
+
+    if (textVariants.length > 0) {
+        conditions.push(`phone IN (${textVariants.map(() => '?').join(',')})`);
+        params.push(...textVariants);
+    }
+
+    if (digitVariants.length > 0) {
+        conditions.push(`REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), '-', ''), ' ', ''), '+', ''), '.', '') IN (${digitVariants.map(() => '?').join(',')})`);
+        params.push(...digitVariants);
+    }
+
+    if (conditions.length === 0) return null;
+    const [rows] = await pool.query(`SELECT * FROM customers WHERE ${conditions.join(' OR ')} LIMIT 1`, params);
+    return rows.length > 0 ? rows[0] : null;
+}
+
+function maskPhone(phone) {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 7) return phone || '';
+    return digits.slice(0, 4) + '****' + digits.slice(-3);
+}
+
+async function completePortalLogin(req, customer, methodLabel = 'Password') {
+    req.session.customerId = customer.id;
+    req.session.customerName = customer.name;
+    delete req.session.portalOtp;
+    await logActivity(pool, 'customer', customer.id, customer.name, 'Login', req.ip, `Customer logged into portal (${methodLabel})`);
+}
+
 // CSRF token generation & validation middleware
 function generateCsrfToken(req) {
     if (!req.session.csrfToken) {
@@ -55,13 +140,23 @@ function generateCsrfToken(req) {
     return req.session.csrfToken;
 }
 
-function validateCsrfToken(req, res, next) {
+async function validateCsrfToken(req, res, next) {
     // Skip for GET requests
     if (req.method === 'GET') return next();
 
     const token = req.body._csrf || req.headers['x-csrf-token'] || req.query._csrf;
     if (!token || token !== req.session.csrfToken) {
-        return res.status(403).json({ success: false, message: 'Invalid CSRF token' });
+        const isJsonRequest = req.xhr || (req.headers['content-type'] && req.headers['content-type'].includes('application/json')) || (req.headers.accept && req.headers.accept.includes('application/json'));
+        if (req.path === '/login' && !isJsonRequest) {
+            let settings = {};
+            try { settings = await loadPortalSettings(); } catch (e) {}
+            return res.status(403).render('portal_login', {
+                error: 'Sesi halaman kedaluwarsa, silakan coba masuk kembali.',
+                settings,
+                csrfToken: generateCsrfToken(req)
+            });
+        }
+        return res.status(403).json({ success: false, message: 'Sesi kedaluwarsa (Invalid CSRF token). Muat ulang halaman.' });
     }
     next();
 }
@@ -84,9 +179,7 @@ const requirePortalAuth = (req, res, next) => {
 router.get('/login', async (req, res) => {
     if (req.session.customerId) return res.redirect('/portal');
     try {
-        const [rows] = await pool.query("SELECT setting_key, setting_value FROM settings");
-        const settings = {};
-        rows.forEach(r => settings[r.setting_key] = r.setting_value);
+        const settings = await loadPortalSettings();
         res.render('portal_login', { error: null, settings, csrfToken: generateCsrfToken(req) });
     } catch (e) {
         res.render('portal_login', { error: null, settings: {}, csrfToken: generateCsrfToken(req) });
@@ -96,56 +189,178 @@ router.get('/login', async (req, res) => {
 // POST /portal/login
 router.post('/login', validateCsrfToken, async (req, res) => {
     const { username, password } = req.body;
-
-    // Basic input validation
-    if (!username || !password) {
-        const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
-        const settings = {};
-        settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
-        return res.render('portal_login', { error: 'Username dan password wajib diisi', settings, csrfToken: generateCsrfToken(req) });
-    }
-
+    let settings = {};
     try {
-        const [rows] = await pool.query('SELECT * FROM customers WHERE pppoe_username = ? OR phone = ?', [username, username]);
-        if (rows.length > 0) {
-            const customer = rows[0];
+        settings = await loadPortalSettings();
+        const loginMode = settings.portal_login_mode || 'password';
 
-            // SECURITY FIX: No hardcoded default password
-            // If portal_password is not set, require admin to set it first
-            if (!customer.portal_password) {
-                const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
-                const settings = {};
-                settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
-                return res.render('portal_login', {
-                    error: 'Password portal belum diatur. Silakan hubungi admin untuk mengatur password pertama kali.',
-                    settings,
-                    csrfToken: generateCsrfToken(req)
-                });
+        // Mode 1: Hanya Nomor WhatsApp (tanpa password & tanpa OTP)
+        if (loginMode === 'wa_only') {
+            if (!username || !String(username).trim()) {
+                return res.render('portal_login', { error: 'Nomor WhatsApp wajib diisi', settings, csrfToken: generateCsrfToken(req) });
             }
-
-            const validPass = await bcrypt.compare(password, customer.portal_password);
-
-            if (validPass) {
-                req.session.customerId = customer.id;
-                req.session.customerName = customer.name;
-                await logActivity(pool, 'customer', customer.id, customer.name, 'Login', req.ip, 'Customer logged into portal');
+            const customer = await findCustomerByIdentifier(username, { phoneOnly: true });
+            if (customer) {
+                await completePortalLogin(req, customer, 'Nomor WA');
                 return res.redirect('/portal');
+            }
+            return res.render('portal_login', { error: 'Nomor WhatsApp tidak terdaftar di sistem kami', settings, csrfToken: generateCsrfToken(req) });
+        }
+
+        // Mode 2: OTP via WhatsApp (harusnya lewat /send-otp & /verify-otp)
+        if (loginMode === 'wa_otp') {
+            return res.render('portal_login', { error: 'Silakan masuk menggunakan kode OTP yang dikirim ke WhatsApp Anda.', settings, csrfToken: generateCsrfToken(req) });
+        }
+
+        // Mode 3: Normal (Username / Nomor HP + PIN/Password)
+        if (!username || !password) {
+            return res.render('portal_login', { error: 'Username/Nomor HP dan password wajib diisi', settings, csrfToken: generateCsrfToken(req) });
+        }
+
+        const customer = await findCustomerByIdentifier(username, { phoneOnly: false });
+        if (customer) {
+            const allowDefaultPin = settings.portal_allow_default_pin !== '0';
+            const defaultPin = settings.portal_default_pin || '1234';
+
+            if (!customer.portal_password) {
+                if (!allowDefaultPin) {
+                    return res.render('portal_login', {
+                        error: 'Password portal belum diatur. Silakan hubungi admin untuk mengatur password pertama kali.',
+                        settings,
+                        csrfToken: generateCsrfToken(req)
+                    });
+                }
+                if (String(password) === String(defaultPin)) {
+                    await completePortalLogin(req, customer, 'PIN Default');
+                    return res.redirect('/portal');
+                }
+            } else {
+                const validPass = await bcrypt.compare(password, customer.portal_password);
+                if (validPass) {
+                    await completePortalLogin(req, customer, 'Password');
+                    return res.redirect('/portal');
+                }
             }
         }
 
-        // Load settings to re-render login page
-        const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
-        const settings = {};
-        settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
-
-        res.render('portal_login', { error: 'Username atau Password salah', settings, csrfToken: generateCsrfToken(req) });
+        res.render('portal_login', { error: 'Username/Nomor HP atau Password salah', settings, csrfToken: generateCsrfToken(req) });
     } catch (err) {
-        let settings = {};
-        try {
-            const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings");
-            settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
-        } catch(e) {}
+        console.error('[Portal Login] Error:', err);
         res.render('portal_login', { error: 'Terjadi kesalahan sistem', settings, csrfToken: generateCsrfToken(req) });
+    }
+});
+
+// POST /portal/send-otp — Kirim OTP ke WhatsApp Pelanggan
+router.post('/send-otp', validateCsrfToken, async (req, res) => {
+    try {
+        const settings = await loadPortalSettings();
+        if ((settings.portal_login_mode || 'password') !== 'wa_otp') {
+            return res.status(400).json({ success: false, message: 'Login OTP WhatsApp sedang tidak aktif' });
+        }
+
+        const { phone } = req.body;
+        if (!phone || !String(phone).trim()) {
+            return res.status(400).json({ success: false, message: 'Masukkan nomor WhatsApp Anda terlebih dahulu' });
+        }
+
+        const customer = await findCustomerByIdentifier(phone, { phoneOnly: true });
+        if (!customer || !customer.phone) {
+            return res.status(404).json({ success: false, message: 'Nomor WhatsApp tidak terdaftar di sistem kami' });
+        }
+
+        // Cooldown 60 detik antar pengiriman OTP
+        const existingOtp = req.session.portalOtp;
+        if (existingOtp && existingOtp.lastSentAt && (Date.now() - existingOtp.lastSentAt) < 60000) {
+            const waitSec = Math.ceil((60000 - (Date.now() - existingOtp.lastSentAt)) / 1000);
+            return res.status(429).json({
+                success: false,
+                message: `Tunggu ${waitSec} detik sebelum meminta kode OTP baru`,
+                cooldown: waitSec
+            });
+        }
+
+        const otpCode = crypto.randomInt(100000, 1000000).toString();
+        const expiryMinutes = Math.max(1, Math.min(30, parseInt(settings.portal_otp_expiry, 10) || 5));
+        const companyName = settings.company_name || 'Dino-Net';
+
+        const defaultTemplate = `🔐 *Kode OTP Portal Pelanggan*\n\nHalo {name},\nKode OTP login Anda adalah: *{otp}*\n\nKode berlaku selama {expiry} menit. Jangan bagikan kode ini kepada siapapun.\n\n{company}`;
+        const rawTemplate = (settings.portal_otp_template && settings.portal_otp_template.trim()) ? settings.portal_otp_template : defaultTemplate;
+        const otpMessage = rawTemplate
+            .replace(/{name}/g, customer.name || 'Pelanggan')
+            .replace(/{otp}/g, otpCode)
+            .replace(/{expiry}/g, String(expiryMinutes))
+            .replace(/{company}/g, companyName);
+
+        const waResult = await sendWhatsApp(pool, customer.phone, otpMessage);
+        if (!waResult || !waResult.success) {
+            return res.status(502).json({
+                success: false,
+                message: `Gagal mengirim OTP ke WhatsApp: ${(waResult && waResult.message) || 'Gateway WhatsApp belum terhubung'}`
+            });
+        }
+
+        req.session.portalOtp = {
+            customerId: customer.id,
+            customerName: customer.name,
+            phone: customer.phone,
+            otp: otpCode,
+            expiresAt: Date.now() + expiryMinutes * 60 * 1000,
+            lastSentAt: Date.now(),
+            attempts: 0
+        };
+
+        res.json({
+            success: true,
+            message: `Kode OTP berhasil dikirim ke WhatsApp ${maskPhone(customer.phone)}`,
+            maskedPhone: maskPhone(customer.phone),
+            cooldown: 60
+        });
+    } catch (e) {
+        console.error('[Portal Send OTP] Error:', e);
+        res.status(500).json({ success: false, message: 'Gagal memproses permintaan OTP: ' + e.message });
+    }
+});
+
+// POST /portal/verify-otp — Verifikasi OTP WhatsApp
+router.post('/verify-otp', validateCsrfToken, async (req, res) => {
+    try {
+        const settings = await loadPortalSettings();
+        if ((settings.portal_login_mode || 'password') !== 'wa_otp') {
+            return res.status(400).json({ success: false, message: 'Login OTP WhatsApp sedang tidak aktif' });
+        }
+
+        const { otp } = req.body;
+        const sessionOtp = req.session.portalOtp;
+
+        if (!sessionOtp) {
+            return res.status(400).json({ success: false, message: 'Sesi OTP tidak ditemukan. Silakan minta kode OTP baru.' });
+        }
+
+        if (Date.now() > sessionOtp.expiresAt) {
+            delete req.session.portalOtp;
+            return res.status(400).json({ success: false, message: 'Kode OTP sudah kedaluwarsa. Silakan minta kode baru.' });
+        }
+
+        if (!otp || String(otp).trim() !== String(sessionOtp.otp)) {
+            sessionOtp.attempts = (sessionOtp.attempts || 0) + 1;
+            if (sessionOtp.attempts >= 5) {
+                delete req.session.portalOtp;
+                return res.status(400).json({ success: false, message: 'Terlalu banyak percobaan salah. Silakan minta kode OTP baru.' });
+            }
+            return res.status(400).json({ success: false, message: `Kode OTP salah (sisa percobaan: ${5 - sessionOtp.attempts})` });
+        }
+
+        const [[customer]] = await pool.query('SELECT * FROM customers WHERE id = ?', [sessionOtp.customerId]);
+        if (!customer) {
+            delete req.session.portalOtp;
+            return res.status(404).json({ success: false, message: 'Data pelanggan tidak ditemukan' });
+        }
+
+        await completePortalLogin(req, customer, 'OTP WhatsApp');
+        res.json({ success: true, redirect: '/portal' });
+    } catch (e) {
+        console.error('[Portal Verify OTP] Error:', e);
+        res.status(500).json({ success: false, message: 'Gagal memverifikasi OTP: ' + e.message });
     }
 });
 
@@ -302,19 +517,24 @@ router.post('/change-password', requirePortalAuth, validateCsrfToken, async (req
     if (!current_password || !new_password) {
         return res.json({ success: false, message: 'Password lama dan baru wajib diisi' });
     }
-    if (new_password.length < 8) {
-        return res.json({ success: false, message: 'Password baru minimal 8 karakter' });
+    if (new_password.length < 6) {
+        return res.json({ success: false, message: 'Password baru minimal 6 karakter' });
     }
 
     try {
         const [[customer]] = await pool.query('SELECT * FROM customers WHERE id=?', [req.session.customerId]);
+        const settings = await loadPortalSettings();
 
-        // SECURITY FIX: No hardcoded default password fallback
+        let validPass = false;
         if (!customer.portal_password) {
-            return res.json({ success: false, message: 'Password portal belum diatur. Hubungi admin.' });
+            if (settings.portal_allow_default_pin === '0') {
+                return res.json({ success: false, message: 'Password portal belum diatur. Hubungi admin.' });
+            }
+            const defaultPin = settings.portal_default_pin || '1234';
+            validPass = String(current_password) === String(defaultPin);
+        } else {
+            validPass = await bcrypt.compare(current_password, customer.portal_password);
         }
-
-        const validPass = await bcrypt.compare(current_password, customer.portal_password);
 
         if (!validPass) return res.json({ success: false, message: 'Password lama salah' });
 

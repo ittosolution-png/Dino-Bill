@@ -70,7 +70,9 @@ async function sendWhatsApp(pool, phone, message) {
                         console.log(`[WA-FONNTE] Sent to ${phone}: HTTP ${res.statusCode} | ${data.slice(0, 150)}`);
                         try {
                             const parsed = JSON.parse(data);
-                            const ok = parsed.status === true || parsed.status === 'true' || res.statusCode < 400;
+                            const ok = parsed.status !== undefined
+                                ? (parsed.status === true || parsed.status === 'true')
+                                : (res.statusCode < 400);
                             resolve({ success: ok, message: parsed.reason || parsed.message || data.slice(0, 100) });
                         } catch {
                             resolve({ success: res.statusCode < 400, message: data.slice(0, 100) });

@@ -35,11 +35,18 @@
         .btn:hover{transform:translateY(-2px);box-shadow:0 15px 30px rgba(59,130,246,0.45);}
         .btn:active{transform:translateY(0);}
         .error{background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.2);color:#FCA5A5;padding:12px;border-radius:14px;font-size:13px;margin-bottom:25px;text-align:center;font-weight:500;}
+        .success-msg{background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.25);color:#6EE7B7;padding:12px;border-radius:14px;font-size:13px;margin-bottom:20px;text-align:center;font-weight:500;}
+        .hint-text{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.4;}
+        .otp-input{text-align:center;font-size:22px;font-weight:700;letter-spacing:8px;font-family:monospace;}
+        .otp-actions{display:flex;justify-content:space-between;align-items:center;margin-top:14px;font-size:12px;}
+        .link-btn{background:none;border:none;color:var(--primary);cursor:pointer;font-size:12px;font-weight:600;padding:4px 0;font-family:'Outfit',sans-serif;}
+        .link-btn:disabled{color:var(--muted);cursor:not-allowed;opacity:0.6;}
         .footer{text-align:center;margin-top:35px;font-size:13px;color:var(--muted);line-height:1.6;}
         .footer a{color:var(--primary);text-decoration:none;font-weight:600;margin-left:4px;}
     </style>
 </head>
 <body>
+    <% const loginMode = (typeof settings !== 'undefined' && settings.portal_login_mode) ? settings.portal_login_mode : 'password'; %>
     <div class="bg-glow"></div>
     <div class="login-container">
         <div class="login-card">
@@ -53,18 +60,58 @@
             </div>
             
             <% if (typeof error !== 'undefined' && error) { %> <div class="error">⚠️ <%= error %></div> <% } %>
-            
-            <form action="/portal/login" method="POST">
-                <div class="form-group">
-                    <label>NOMOR HP / USERNAME</label>
-                    <input type="text" name="username" class="form-control" placeholder="Contoh: 081234567890 atau pppoe_user" required autofocus>
+
+            <% if (loginMode === 'wa_only') { %>
+                <form action="/portal/login" method="POST">
+                    <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                    <div class="form-group">
+                        <label>NOMOR WHATSAPP TERDAFTAR</label>
+                        <input type="tel" name="username" class="form-control" placeholder="Contoh: 081234567890" required autofocus>
+                        <div class="hint-text">Masukkan nomor WhatsApp yang terdaftar pada akun Anda untuk langsung masuk.</div>
+                    </div>
+                    <button type="submit" class="btn">Masuk Dengan WhatsApp</button>
+                </form>
+            <% } else if (loginMode === 'wa_otp') { %>
+                <div id="otpAlert" style="display:none"></div>
+
+                <div id="otpStep1">
+                    <div class="form-group">
+                        <label>NOMOR WHATSAPP TERDAFTAR</label>
+                        <input type="tel" id="otpPhone" class="form-control" placeholder="Contoh: 081234567890" autofocus>
+                        <div class="hint-text">Kami akan mengirimkan kode OTP 6 digit ke nomor WhatsApp Anda.</div>
+                    </div>
+                    <button type="button" id="btnSendOtp" class="btn" onclick="sendOtp()">Kirim Kode OTP via WhatsApp</button>
                 </div>
-                <div class="form-group">
-                    <label>PIN / PASSWORD</label>
-                    <input type="password" name="password" class="form-control" placeholder="••••••••" required>
+
+                <div id="otpStep2" style="display:none">
+                    <div class="form-group">
+                        <label>KODE OTP WHATSAPP</label>
+                        <input type="text" id="otpCode" class="form-control otp-input" maxlength="6" inputmode="numeric" pattern="[0-9]*" placeholder="••••••">
+                        <div id="otpSentInfo" class="hint-text"></div>
+                    </div>
+                    <button type="button" id="btnVerifyOtp" class="btn" onclick="verifyOtp()">Verifikasi &amp; Masuk</button>
+                    <div class="otp-actions">
+                        <button type="button" id="btnResendOtp" class="link-btn" onclick="sendOtp(true)">Kirim Ulang OTP</button>
+                        <button type="button" class="link-btn" style="color:var(--muted)" onclick="resetOtpStep()">Ganti Nomor</button>
+                    </div>
                 </div>
-                <button type="submit" class="btn">Masuk Ke Portal</button>
-            </form>
+            <% } else { %>
+                <form action="/portal/login" method="POST">
+                    <input type="hidden" name="_csrf" value="<%= csrfToken %>">
+                    <div class="form-group">
+                        <label>NOMOR HP / USERNAME</label>
+                        <input type="text" name="username" class="form-control" placeholder="Contoh: 081234567890 atau pppoe_user" required autofocus>
+                    </div>
+                    <div class="form-group">
+                        <label>PIN / PASSWORD</label>
+                        <input type="password" name="password" class="form-control" placeholder="••••••••" required>
+                        <% if (typeof settings === 'undefined' || settings.portal_allow_default_pin !== '0') { %>
+                            <div class="hint-text">Pelanggan baru dapat login menggunakan PIN default: <b><%= (typeof settings !== 'undefined' && settings.portal_default_pin) ? settings.portal_default_pin : '1234' %></b></div>
+                        <% } %>
+                    </div>
+                    <button type="submit" class="btn">Masuk Ke Portal</button>
+                </form>
+            <% } %>
             
             <div class="footer">
                 Butuh bantuan akses?<br>
@@ -86,6 +133,138 @@
     <script>
         // Clear ad popup flag so it appears on next login session
         sessionStorage.removeItem('portal_ad_shown');
+
+        const PORTAL_CSRF = '<%= csrfToken %>';
+        let resendTimer = null;
+
+        function showOtpAlert(msg, type) {
+            const el = document.getElementById('otpAlert');
+            if (!el) return;
+            el.className = type === 'success' ? 'success-msg' : 'error';
+            el.textContent = (type === 'success' ? '✅ ' : '⚠️ ') + msg;
+            el.style.display = 'block';
+        }
+
+        function startResendCountdown(seconds) {
+            const btn = document.getElementById('btnResendOtp');
+            if (!btn) return;
+            if (resendTimer) clearInterval(resendTimer);
+            let left = seconds || 60;
+            btn.disabled = true;
+            btn.textContent = `Kirim Ulang (${left}d)`;
+            resendTimer = setInterval(() => {
+                left--;
+                if (left <= 0) {
+                    clearInterval(resendTimer);
+                    resendTimer = null;
+                    btn.disabled = false;
+                    btn.textContent = 'Kirim Ulang OTP';
+                } else {
+                    btn.textContent = `Kirim Ulang (${left}d)`;
+                }
+            }, 1000);
+        }
+
+        async function sendOtp(isResend = false) {
+            const phoneEl = document.getElementById('otpPhone');
+            const btn = document.getElementById(isResend ? 'btnResendOtp' : 'btnSendOtp');
+            const phone = phoneEl ? phoneEl.value.trim() : '';
+            if (!phone) {
+                showOtpAlert('Masukkan nomor WhatsApp Anda terlebih dahulu', 'error');
+                return;
+            }
+            btn.disabled = true;
+            const origText = btn.textContent;
+            btn.textContent = 'Mengirim OTP...';
+            try {
+                const res = await fetch('/portal/send-otp', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-csrf-token': PORTAL_CSRF
+                    },
+                    body: JSON.stringify({ phone })
+                });
+                const d = await res.json();
+                if (d.success) {
+                    showOtpAlert(d.message, 'success');
+                    document.getElementById('otpStep1').style.display = 'none';
+                    document.getElementById('otpStep2').style.display = 'block';
+                    document.getElementById('otpSentInfo').textContent = `Kode dikirim ke ${d.maskedPhone || phone}`;
+                    document.getElementById('otpCode').value = '';
+                    document.getElementById('otpCode').focus();
+                    startResendCountdown(d.cooldown || 60);
+                } else {
+                    showOtpAlert(d.message || 'Gagal mengirim OTP', 'error');
+                    if (d.cooldown) startResendCountdown(d.cooldown);
+                }
+            } catch (e) {
+                showOtpAlert('Gagal terhubung ke server', 'error');
+            } finally {
+                if (!isResend || btn.textContent === 'Mengirim OTP...') {
+                    btn.disabled = false;
+                    btn.textContent = origText;
+                }
+            }
+        }
+
+        async function verifyOtp() {
+            const otpEl = document.getElementById('otpCode');
+            const btn = document.getElementById('btnVerifyOtp');
+            const otp = otpEl ? otpEl.value.trim() : '';
+            if (!otp) {
+                showOtpAlert('Masukkan kode OTP terlebih dahulu', 'error');
+                return;
+            }
+            btn.disabled = true;
+            btn.textContent = 'Memverifikasi...';
+            try {
+                const res = await fetch('/portal/verify-otp', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-csrf-token': PORTAL_CSRF
+                    },
+                    body: JSON.stringify({ otp })
+                });
+                const d = await res.json();
+                if (d.success) {
+                    window.location.href = d.redirect || '/portal';
+                } else {
+                    showOtpAlert(d.message || 'Kode OTP tidak valid', 'error');
+                    btn.disabled = false;
+                    btn.textContent = 'Verifikasi & Masuk';
+                }
+            } catch (e) {
+                showOtpAlert('Gagal terhubung ke server', 'error');
+                btn.disabled = false;
+                btn.textContent = 'Verifikasi & Masuk';
+            }
+        }
+
+        function resetOtpStep() {
+            if (resendTimer) {
+                clearInterval(resendTimer);
+                resendTimer = null;
+            }
+            document.getElementById('otpAlert').style.display = 'none';
+            document.getElementById('otpStep2').style.display = 'none';
+            document.getElementById('otpStep1').style.display = 'block';
+            document.getElementById('otpPhone').focus();
+        }
+
+        const otpPhoneInput = document.getElementById('otpPhone');
+        if (otpPhoneInput) {
+            otpPhoneInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); sendOtp(); }
+            });
+        }
+        const otpCodeInput = document.getElementById('otpCode');
+        if (otpCodeInput) {
+            otpCodeInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); verifyOtp(); }
+            });
+        }
     </script>
 </body>
 </html>

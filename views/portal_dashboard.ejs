@@ -407,6 +407,7 @@
 <script>
     // Active gateway passed from server
     const PAYMENT_GATEWAY = '<%= paymentGateway %>';
+    const CSRF_TOKEN = '<%= csrfToken %>';
     let currentInvoiceId = null;
 
     function showSection(id) {
@@ -463,7 +464,7 @@
         try {
             const res = await fetch(`/portal/pay/${currentInvoiceId}`, {
                 method: 'POST',
-                headers: {'Content-Type': 'application/json'},
+                headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
                 body: JSON.stringify({ method: methodCode })
             });
             const d = await res.json();
@@ -483,7 +484,7 @@
         const description = document.getElementById('ticket_desc').value;
         const res = await fetch('/portal/ticket', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
             body: JSON.stringify({ title, description })
         });
         const d = await res.json();
@@ -528,7 +529,7 @@
         const email = document.getElementById('pEmail').value;
         const res = await fetch('/portal/update-profile', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
             body: JSON.stringify({ phone, email })
         });
         const d = await res.json();
@@ -541,7 +542,7 @@
         const new_password = document.getElementById('newPw').value;
         const res = await fetch('/portal/change-password', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
             body: JSON.stringify({ current_password, new_password })
         });
         const d = await res.json();
@@ -582,7 +583,7 @@
         try {
             const res = await fetch('/portal/wifi', {
                 method: 'POST',
-                headers: {'Content-Type': 'application/json'},
+                headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
                 body: JSON.stringify({ ssid, password })
             });
             const d = await res.json();
@@ -612,6 +613,7 @@
         try {
             const res = await fetch(`/portal/upload-proof/${invoiceId}`, {
                 method: 'POST',
+                headers: {'x-csrf-token': CSRF_TOKEN},
                 body: formData
             });
             const d = await res.json();

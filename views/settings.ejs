@@ -19,6 +19,14 @@
         .form-row{display:grid;grid-template-columns:1fr 1fr;gap:16px;}
         .toast{position:fixed;bottom:24px;right:24px;background:var(--toast-bg);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:14px 20px;z-index:9999;display:none;font-size:14px;}.toast.show{display:block;}
         .update-section{background:rgba(139,92,246,.08);border:1px solid rgba(139,92,246,.2);border-radius:12px;padding:20px;margin-top:8px;}
+        .portal-toggle-card{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 18px;border-radius:12px;border:1px solid var(--border);background:rgba(255,255,255,0.02);margin-bottom:12px;transition:all .2s;}
+        .portal-toggle-card.active-mode{border-color:rgba(59,130,246,0.5);background:rgba(59,130,246,0.08);}
+        .portal-switch{position:relative;display:inline-block;width:48px;height:26px;flex-shrink:0;}
+        .portal-switch input{opacity:0;width:0;height:0;}
+        .portal-slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:rgba(255,255,255,0.15);transition:.25s;border-radius:26px;border:1px solid rgba(255,255,255,0.1);}
+        .portal-slider:before{position:absolute;content:"";height:18px;width:18px;left:3px;bottom:3px;background:white;transition:.25s;border-radius:50%;}
+        .portal-switch input:checked + .portal-slider{background:var(--primary);border-color:var(--primary);}
+        .portal-switch input:checked + .portal-slider:before{transform:translateX(22px);}
         @media(max-width:768px){.main{margin-left:0;}.form-row{grid-template-columns:1fr;}}
     </style>
 </head>
@@ -34,6 +42,7 @@
         <!-- Tabs -->
         <div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
             <button class="tab-btn active" onclick="showTab('company')">🏢 <%= t.company %></button>
+            <button class="tab-btn" onclick="showTab('portal')">🔐 Portal Pelanggan</button>
             <button class="tab-btn" onclick="showTab('wa')">💬 <%= t.whatsapp %></button>
             <button class="tab-btn" onclick="showTab('telegram')">✈️ <%= t.telegram %></button>
             <button class="tab-btn" onclick="showTab('payment')">💳 <%= t.payment %></button>
@@ -137,6 +146,76 @@
                         <span style="font-size: 11px; color: var(--muted);">Format yang didukung: PNG, JPG, JPEG, SVG, WebP. Maks 2MB.</span>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <!-- Tab: Portal Pelanggan -->
+        <div id="tab-portal" class="tab-content card" style="display:none">
+            <h2 class="section-title">🔐 Pengaturan Login Portal Pelanggan</h2>
+            <p class="setting-desc">Atur metode masuk (login) pelanggan ke Portal Pelanggan (<code>/portal/login</code>). Jika kedua tombol di bawah dimatikan, portal menggunakan mode standar (Username/No. WA + PIN/Password).</p>
+
+            <% const currentPortalMode = settings.portal_login_mode || 'password'; %>
+            <input type="hidden" id="portal_login_mode" value="<%= currentPortalMode %>">
+
+            <div id="portalModeBanner" style="padding:12px 16px;border-radius:10px;border:1px solid rgba(59,130,246,0.3);background:rgba(59,130,246,0.08);margin-bottom:18px;font-size:13px;">
+                Mode Aktif Saat Ini: <strong id="portalModeLabel">-</strong>
+            </div>
+
+            <div id="card_toggle_otp" class="portal-toggle-card <%= currentPortalMode === 'wa_otp' ? 'active-mode' : '' %>">
+                <div>
+                    <div style="font-weight:600;font-size:14px;margin-bottom:4px;">📲 Enable OTP ke WA Client</div>
+                    <div style="font-size:12px;color:var(--muted);line-height:1.4;">Pelanggan login menggunakan nomor WhatsApp lalu menerima kode OTP 6 digit otomatis melalui WhatsApp Gateway yang aktif.</div>
+                </div>
+                <label class="portal-switch">
+                    <input type="checkbox" id="toggle_portal_otp" <%= currentPortalMode === 'wa_otp' ? 'checked' : '' %> onchange="onPortalToggleChange('otp')">
+                    <span class="portal-slider"></span>
+                </label>
+            </div>
+
+            <div id="card_toggle_wa_only" class="portal-toggle-card <%= currentPortalMode === 'wa_only' ? 'active-mode' : '' %>">
+                <div>
+                    <div style="font-weight:600;font-size:14px;margin-bottom:4px;">📱 Hanya Login Menggunakan Nomor WA Saja</div>
+                    <div style="font-size:12px;color:var(--muted);line-height:1.4;">Pelanggan cukup memasukkan nomor WhatsApp terdaftar untuk langsung masuk ke portal tanpa password dan tanpa OTP.</div>
+                </div>
+                <label class="portal-switch">
+                    <input type="checkbox" id="toggle_portal_wa_only" <%= currentPortalMode === 'wa_only' ? 'checked' : '' %> onchange="onPortalToggleChange('wa_only')">
+                    <span class="portal-slider"></span>
+                </label>
+            </div>
+
+            <div id="portal_password_section" style="margin-top:20px;padding-top:20px;border-top:1px solid var(--border);">
+                <h3 style="font-size:14px;margin:0 0 12px;color:var(--primary)">🔑 Pengaturan PIN / Token Default (Mode Password)</h3>
+                <div class="portal-toggle-card" style="margin-bottom:14px;">
+                    <div>
+                        <div style="font-weight:600;font-size:13px;margin-bottom:3px;">Izinkan Login PIN/Token Default</div>
+                        <div style="font-size:12px;color:var(--muted);">Berlaku bagi pelanggan yang belum pernah mengatur password portal sendiri.</div>
+                    </div>
+                    <label class="portal-switch">
+                        <input type="checkbox" id="portal_allow_default_pin" <%= settings.portal_allow_default_pin !== '0' ? 'checked' : '' %>>
+                        <span class="portal-slider"></span>
+                    </label>
+                </div>
+                <div class="form-group" style="max-width:300px;">
+                    <label>PIN / Token Default</label>
+                    <input type="text" id="portal_default_pin" class="form-control" value="<%= settings.portal_default_pin || '1234' %>" placeholder="1234">
+                </div>
+            </div>
+
+            <div id="portal_otp_section" style="margin-top:20px;padding-top:20px;border-top:1px solid var(--border);">
+                <h3 style="font-size:14px;margin:0 0 12px;color:#10B981">💬 Pengaturan OTP WhatsApp</h3>
+                <div class="form-group" style="max-width:300px;">
+                    <label>Masa Berlaku OTP (Menit)</label>
+                    <input type="number" id="portal_otp_expiry" class="form-control" value="<%= settings.portal_otp_expiry || 5 %>" min="1" max="30">
+                </div>
+                <div class="form-group">
+                    <label>Template Pesan OTP WhatsApp</label>
+                    <textarea id="portal_otp_template" class="form-control" rows="5" placeholder="Kosongkan untuk menggunakan template default"><%= settings.portal_otp_template || '' %></textarea>
+                    <span style="font-size:11px;color:var(--muted);display:block;margin-top:4px;">Variabel tersedia: <code>{name}</code>, <code>{otp}</code>, <code>{expiry}</code>, <code>{company}</code></span>
+                </div>
+            </div>
+
+            <div style="margin-top:20px;">
+                <button type="button" class="btn btn-primary" onclick="savePortalSettings()">💾 Simpan Pengaturan Portal</button>
             </div>
         </div>
 
@@ -966,6 +1045,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (duitkuCb) duitkuCb.value = window.location.origin + '/api/duitku/callback';
     
     toggleWAFields();
+    syncPortalModeUI();
     setInterval(checkWAStatus, 5000);
     checkWAStatus();
     if(document.getElementById('tripay_api_key').value) testTripay(true);
@@ -1338,6 +1418,63 @@ function downloadAndroidSource() {
     
     showToast('⏳ Sedang merakit Source Code (ZIP)...', 'success');
     window.location.href = `/settings/api/download-android-source?app_name=${encodeURIComponent(appName)}&url=${encodeURIComponent(appUrl)}&color=${encodeURIComponent(themeColor)}`;
+}
+
+function onPortalToggleChange(source) {
+    const otpToggle = document.getElementById('toggle_portal_otp');
+    const waOnlyToggle = document.getElementById('toggle_portal_wa_only');
+    if (source === 'otp' && otpToggle.checked) {
+        waOnlyToggle.checked = false;
+    } else if (source === 'wa_only' && waOnlyToggle.checked) {
+        otpToggle.checked = false;
+    }
+    syncPortalModeUI();
+}
+
+function syncPortalModeUI() {
+    const otpToggle = document.getElementById('toggle_portal_otp');
+    const waOnlyToggle = document.getElementById('toggle_portal_wa_only');
+    const modeInput = document.getElementById('portal_login_mode');
+    const modeLabel = document.getElementById('portalModeLabel');
+    const cardOtp = document.getElementById('card_toggle_otp');
+    const cardWaOnly = document.getElementById('card_toggle_wa_only');
+    const pwSection = document.getElementById('portal_password_section');
+    const otpSection = document.getElementById('portal_otp_section');
+    if (!otpToggle || !waOnlyToggle || !modeInput) return;
+
+    let mode = 'password';
+    if (otpToggle.checked) mode = 'wa_otp';
+    else if (waOnlyToggle.checked) mode = 'wa_only';
+
+    modeInput.value = mode;
+    if (cardOtp) cardOtp.classList.toggle('active-mode', mode === 'wa_otp');
+    if (cardWaOnly) cardWaOnly.classList.toggle('active-mode', mode === 'wa_only');
+
+    if (modeLabel) {
+        if (mode === 'wa_otp') modeLabel.textContent = '📲 OTP ke WhatsApp Client (Nomor WA + Kode OTP 6 Digit)';
+        else if (mode === 'wa_only') modeLabel.textContent = '📱 Hanya Nomor WhatsApp Saja (Tanpa Password & Tanpa OTP)';
+        else modeLabel.textContent = '🔑 Standar (Username / No. WA + PIN / Password)';
+    }
+    if (pwSection) pwSection.style.opacity = mode === 'password' ? '1' : '0.5';
+    if (otpSection) otpSection.style.opacity = mode === 'wa_otp' ? '1' : '0.5';
+}
+
+async function savePortalSettings() {
+    syncPortalModeUI();
+    const payload = {
+        portal_login_mode: document.getElementById('portal_login_mode').value,
+        portal_allow_default_pin: cbVal('portal_allow_default_pin'),
+        portal_default_pin: (document.getElementById('portal_default_pin').value || '1234').trim(),
+        portal_otp_expiry: document.getElementById('portal_otp_expiry').value || '5',
+        portal_otp_template: document.getElementById('portal_otp_template').value || ''
+    };
+    const res = await fetch('/settings/api/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    const d = await res.json();
+    showToast(d.message, d.success ? 'success' : 'error');
 }
 
 function showToast(msg,type){const t=document.getElementById('toast');t.textContent=msg;t.style.borderColor=type==='success'?'rgba(16,185,129,.4)':'rgba(239,68,68,.4)';t.style.color=type==='success'?'#10B981':'#EF4444';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3500);}

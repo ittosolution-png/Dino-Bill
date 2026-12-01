@@ -568,7 +568,12 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
         ['flip_secret_key', ''], ['flip_validation_token', ''], ['flip_mode', ''],
         ['xendit_secret_key', ''], ['xendit_callback_token', ''], ['xendit_mode', ''],
         ['duitku_merchant_code', ''], ['duitku_api_key', ''], ['duitku_mode', ''],
-        ['manual_payment_qris', '']
+        ['manual_payment_qris', ''],
+        ['portal_login_mode', 'password'],
+        ['portal_allow_default_pin', '1'],
+        ['portal_default_pin', '1234'],
+        ['portal_otp_expiry', '5'],
+        ['portal_otp_template', '']
       ];
       await pool.query('INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ?', [defaultSettings]);
 
