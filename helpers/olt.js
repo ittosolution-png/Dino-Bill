@@ -465,7 +465,7 @@ class HiosoOLT {
     }
 }
 
-let _oltBgSyncRunning = false;
+let _oltSyncPromise = null;
 let _lastOltBgSync = 0;
 
 function extractAcsVal(obj, dotPath) {
@@ -620,53 +620,90 @@ async function fetchGenieAcsSignalMap(pool) {
             }
         }
     } catch (e) {
-        // Non-fatal: fallback to OLT DB if ACS unreachable/slow
+        // Non-fatal: fallback cleanly
     }
     return map;
 }
 
 /**
- * Syncs all active OLTs into hioso_onus (used by background refresh & cron).
+ * Syncs a single OLT row via SNMP into hioso_onus.
+ */
+async function syncSingleOlt(pool, olt) {
+    const helper = new HiosoOLT(olt.host, olt.community, olt.port);
+    const brand = (olt.brand || 'HIOSO').toUpperCase().trim();
+    const isCdata = brand === 'CDATA' || brand === 'C-DATA';
+    const { onus, detectedProfile } = isCdata
+        ? await helper.getCdataOnuList()
+        : await helper.getOnuList(brand === 'HIOSO' ? (olt.last_profile || 'HIOSO_C') : olt.brand);
+
+    if (detectedProfile && detectedProfile !== olt.last_profile && !isCdata) {
+        await pool.query('UPDATE hioso_olts SET last_profile = ? WHERE id = ?', [detectedProfile, olt.id]);
+    }
+
+    await pool.query('DELETE FROM hioso_onus WHERE olt_id = ?', [olt.id]);
+    if (onus.length > 0) {
+        const values = onus.map(o => [olt.id, o.index, o.name, o.sn || 'Unknown', o.mac || '', o.tx_power, o.rx_power, o.status]);
+        await pool.query(
+            'INSERT INTO hioso_onus (olt_id, onu_index, name, sn, mac, tx_power, rx_power, status) VALUES ?',
+            [values]
+        );
+    }
+    return onus.length;
+}
+
+/**
+ * Syncs one OLT by ID into hioso_onus.
+ */
+async function syncOltById(pool, oltId) {
+    const [[olt]] = await pool.query('SELECT * FROM hioso_olts WHERE id = ? AND status = "active"', [oltId]);
+    if (!olt) throw new Error('OLT tidak ditemukan atau nonaktif');
+    return await syncSingleOlt(pool, olt);
+}
+
+/**
+ * Syncs all active OLTs into hioso_onus (deduplicated if already running).
  */
 async function syncActiveOlts(pool) {
-    if (_oltBgSyncRunning) return;
-    _oltBgSyncRunning = true;
+    if (_oltSyncPromise) return await _oltSyncPromise;
     _lastOltBgSync = Date.now();
-    try {
+    _oltSyncPromise = (async () => {
         const [olts] = await pool.query('SELECT * FROM hioso_olts WHERE status = "active"');
+        let totalOnus = 0;
+        let successCount = 0;
         for (const olt of olts) {
             try {
-                const helper = new HiosoOLT(olt.host, olt.community, olt.port);
-                const brand = (olt.brand || 'HIOSO').toUpperCase().trim();
-                const isCdata = brand === 'CDATA' || brand === 'C-DATA';
-                const { onus, detectedProfile } = isCdata
-                    ? await helper.getCdataOnuList()
-                    : await helper.getOnuList(brand === 'HIOSO' ? (olt.last_profile || 'HIOSO_C') : olt.brand);
-
-                if (detectedProfile && detectedProfile !== olt.last_profile && !isCdata) {
-                    await pool.query('UPDATE hioso_olts SET last_profile = ? WHERE id = ?', [detectedProfile, olt.id]);
-                }
-
-                await pool.query('DELETE FROM hioso_onus WHERE olt_id = ?', [olt.id]);
-                if (onus.length > 0) {
-                    const values = onus.map(o => [olt.id, o.index, o.name, o.sn || 'Unknown', o.mac || '', o.tx_power, o.rx_power, o.status]);
-                    await pool.query(
-                        'INSERT INTO hioso_onus (olt_id, onu_index, name, sn, mac, tx_power, rx_power, status) VALUES ?',
-                        [values]
-                    );
-                }
+                totalOnus += await syncSingleOlt(pool, olt);
+                successCount++;
             } catch (err) {
                 console.error(`[OLT SYNC HELPER] Error for ${olt.name}:`, err.message);
             }
         }
+        return { successCount, totalOlts: olts.length, totalOnus };
+    })();
+    try {
+        return await _oltSyncPromise;
     } finally {
-        _oltBgSyncRunning = false;
+        _oltSyncPromise = null;
     }
 }
 
+function matchOnuFromMap(onuMap, pppoe, name) {
+    if (pppoe) {
+        const p = pppoe.trim().toLowerCase();
+        if (onuMap[p]) return onuMap[p];
+        const shortUser = p.split('@')[0];
+        if (shortUser && onuMap[shortUser]) return onuMap[shortUser];
+    }
+    if (name && onuMap[name.trim().toLowerCase()]) {
+        return onuMap[name.trim().toLowerCase()];
+    }
+    return null;
+}
+
 /**
- * Enriches map/search customer rows with signal from OLT cache + GenieACS,
- * triggering non-blocking background OLT sync when cache is >5 minutes old.
+ * Enriches map/search customer rows with signal prioritizing OLT (hioso_onus),
+ * falling back to GenieACS only if OLT has no matching ONU.
+ * Triggers non-blocking background OLT sync when cache is >5 minutes old.
  */
 async function enrichCustomersWithOnuSignal(pool, customers) {
     if (!Array.isArray(customers) || customers.length === 0) return;
@@ -680,22 +717,19 @@ async function enrichCustomersWithOnuSignal(pool, customers) {
     const onuMap = {};
     let newestOltTs = 0;
     for (const o of onus) {
-        if (o.name) onuMap[o.name.toLowerCase()] = o;
+        if (o.name) onuMap[o.name.trim().toLowerCase()] = o;
         const ts = o.last_updated ? new Date(o.last_updated).getTime() : 0;
         if (ts > newestOltTs) newestOltTs = ts;
     }
 
-    // Trigger non-blocking OLT sync if cache is empty or older than 5 minutes (throttled every 3 min)
     const now = Date.now();
     if ((!newestOltTs || (now - newestOltTs > 300000)) && (now - _lastOltBgSync > 180000)) {
         syncActiveOlts(pool).catch(err => console.error('[BG OLT SYNC]', err.message));
     }
 
     for (const c of customers) {
-        const onu = (c.pppoe_username && onuMap[c.pppoe_username.toLowerCase()]) ||
-            (c.name && onuMap[c.name.toLowerCase()]);
-        const acs = (c.pppoe_username && acsMap[c.pppoe_username.toLowerCase()]) ||
-            (c.name && acsMap[c.name.toLowerCase()]);
+        const onu = matchOnuFromMap(onuMap, c.pppoe_username, c.name);
+        const acs = matchOnuFromMap(acsMap, c.pppoe_username, c.name);
 
         c.olt_id = onu ? onu.olt_id : null;
         c.onu_index = onu ? onu.onu_index : null;
@@ -703,13 +737,9 @@ async function enrichCustomersWithOnuSignal(pool, customers) {
         let redaman = onu ? onu.rx_power : 'N/A';
         let onuStatus = onu ? onu.status : 'N/A';
 
-        if (acs) {
-            const onuTs = onu && onu.last_updated ? new Date(onu.last_updated).getTime() : 0;
-            const onuInvalid = !onu || onu.rx_power === 'N/A' || onu.rx_power === '0.00' || (onu.status === 'Down' && acs.status === 'Up');
-            if (onuInvalid || acs.lastInformMs > onuTs) {
-                redaman = acs.rx_power;
-                onuStatus = acs.status;
-            }
+        if (!onu && acs) {
+            redaman = acs.rx_power;
+            onuStatus = acs.status;
         }
 
         c.redaman = redaman;
@@ -718,11 +748,43 @@ async function enrichCustomersWithOnuSignal(pool, customers) {
     }
 }
 
-/**
- * Fetches live RX power & status from OLT SNMP (and updates DB) or falls back to GenieACS.
- */
-async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false, force = false }) {
+async function findOnuRowInDb(pool, { olt_id, index, pppoe, customer_name }) {
+    const candidates = [];
+    if (pppoe) {
+        const p = pppoe.trim();
+        candidates.push(p);
+        const shortUser = p.split('@')[0];
+        if (shortUser && shortUser !== p) candidates.push(shortUser);
+    }
+    if (customer_name) candidates.push(customer_name.trim());
+
+    if (candidates.length > 0) {
+        const placeholders = candidates.map(() => '?').join(',');
+        const params = olt_id ? [olt_id, ...candidates] : candidates;
+        const sql = olt_id
+            ? `SELECT olt_id, onu_index, name, rx_power, status FROM hioso_onus WHERE olt_id = ? AND LOWER(TRIM(name)) IN (${placeholders.replace(/\?/g, 'LOWER(?)')}) ORDER BY status DESC, last_updated DESC LIMIT 1`
+            : `SELECT olt_id, onu_index, name, rx_power, status FROM hioso_onus WHERE LOWER(TRIM(name)) IN (${placeholders.replace(/\?/g, 'LOWER(?)')}) ORDER BY status DESC, last_updated DESC LIMIT 1`;
+        const [[byName]] = await pool.query(sql, params);
+        if (byName) return byName;
+    }
+
     if (olt_id && index) {
+        const [[byIdx]] = await pool.query(
+            'SELECT olt_id, onu_index, name, rx_power, status FROM hioso_onus WHERE olt_id = ? AND onu_index = ?',
+            [olt_id, index]
+        );
+        if (byIdx) return byIdx;
+    }
+    return null;
+}
+
+/**
+ * Fetches live RX power & status directly from OLT (walking 1 OLT on force=1 or when single-get fails),
+ * with GenieACS fallback only if no OLT data is available.
+ */
+async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, customer_name, refresh = false, force = false }) {
+    // 1. Fast single-ONU SNMP query first when not force-walking (e.g. map popup)
+    if (olt_id && index && !force) {
         try {
             const [[olt]] = await pool.query('SELECT * FROM hioso_olts WHERE id = ?', [olt_id]);
             if (olt && olt.status === 'active') {
@@ -731,21 +793,43 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false,
                 const profileName = isCdata ? 'CDATA' : (olt.last_profile || (brand !== 'HIOSO' ? brand : 'HIOSO_C'));
                 const helper = new HiosoOLT(olt.host, olt.community, olt.port);
                 const live = await helper.getOnuData(index, profileName);
-                if (live && live.rx_power !== undefined) {
+                if (live && live.rx_power !== undefined && live.rx_power !== '0.00') {
                     await pool.query(
                         'UPDATE hioso_onus SET rx_power = ?, status = ?, last_updated = NOW() WHERE olt_id = ? AND onu_index = ?',
                         [live.rx_power, live.status, olt_id, index]
                     );
-                    if (live.rx_power !== '0.00' || !pppoe) {
-                        return { success: true, rx_power: live.rx_power, status: live.status, source: 'olt', live: true };
-                    }
+                    return { success: true, rx_power: live.rx_power, status: live.status, olt_id, onu_index: index, source: 'olt', live: true };
                 }
             }
         } catch (e) {
-            console.warn('[LIVE ONU INFO] OLT query failed, trying fallback:', e.message);
+            console.warn('[LIVE ONU INFO] Single OLT get failed, falling back to full OLT sync:', e.message);
         }
     }
 
+    // 2. Full OLT SNMP walk (1 OLT if olt_id known, else active OLTs) when force=1 or single-get failed/missing
+    try {
+        if (olt_id) {
+            await syncOltById(pool, olt_id);
+        } else {
+            await syncActiveOlts(pool);
+        }
+        const syncedOnu = await findOnuRowInDb(pool, { olt_id, index, pppoe, customer_name });
+        if (syncedOnu) {
+            return {
+                success: true,
+                rx_power: syncedOnu.rx_power,
+                status: syncedOnu.status,
+                olt_id: syncedOnu.olt_id,
+                onu_index: syncedOnu.onu_index,
+                source: 'olt-sync',
+                live: true
+            };
+        }
+    } catch (e) {
+        console.warn('[LIVE ONU INFO] OLT sync failed:', e.message);
+    }
+
+    // 3. Fallback to GenieACS only if OLT did not return this ONU
     if (pppoe) {
         try {
             const s = await getAcsSettings(pool);
@@ -775,34 +859,21 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false,
                 if (dev && (refresh || force)) {
                     const rawHit = findDevRawRx(dev);
                     const targetObj = rawHit ? rawHit.path : 'VirtualParameters.OpticalRXPower';
-                    const targetTs = (() => {
-                        if (rawHit) {
-                            let node = dev;
-                            for (const pt of rawHit.path.split('.')) node = node && node[pt] ? node[pt] : null;
-                            return (node && node._timestamp) ? new Date(node._timestamp).getTime() : 0;
-                        }
-                        return dev?.VirtualParameters?.OpticalRXPower?._timestamp
-                            ? new Date(dev.VirtualParameters.OpticalRXPower._timestamp).getTime()
-                            : 0;
-                    })();
-                    const minAgeMs = force ? 5000 : 30000;
-                    if (!targetTs || (Date.now() - targetTs > minAgeMs)) {
-                        try {
-                            const taskRes = await axios.post(
-                                `${baseUrl}/devices/${encodeURIComponent(dev._id)}/tasks`,
-                                { name: 'refreshObject', objectName: targetObj },
-                                { params: { connection_request: '' }, auth, timeout: 6000 }
-                            );
-                            if (taskRes.status === 200) gotLiveAcs = true;
-                            const reRes = await axios.get(`${baseUrl}/devices`, {
-                                params: { query: JSON.stringify({ _id: dev._id }) },
-                                auth,
-                                timeout: 3000
-                            });
-                            if (Array.isArray(reRes.data) && reRes.data[0]) dev = reRes.data[0];
-                        } catch (_) {
-                            // Ignore connection_request cooldown/timeout; use latest ACS value
-                        }
+                    try {
+                        const taskRes = await axios.post(
+                            `${baseUrl}/devices/${encodeURIComponent(dev._id)}/tasks`,
+                            { name: 'refreshObject', objectName: targetObj },
+                            { params: { connection_request: '' }, auth, timeout: 6000 }
+                        );
+                        if (taskRes.status === 200) gotLiveAcs = true;
+                        const reRes = await axios.get(`${baseUrl}/devices`, {
+                            params: { query: JSON.stringify({ _id: dev._id }) },
+                            auth,
+                            timeout: 3000
+                        });
+                        if (Array.isArray(reRes.data) && reRes.data[0]) dev = reRes.data[0];
+                    } catch (_) {
+                        // Ignore connection_request cooldown/timeout; use latest ACS value
                     }
                 }
 
@@ -820,21 +891,26 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false,
         }
     }
 
-    if (olt_id && index) {
-        const [[onu]] = await pool.query(
-            'SELECT rx_power, status FROM hioso_onus WHERE olt_id = ? AND onu_index = ?',
-            [olt_id, index]
-        );
-        if (onu) {
-            return { success: true, rx_power: onu.rx_power, status: onu.status, source: 'cache', live: false };
-        }
+    // 4. Last fallback: cached hioso_onus row
+    const cached = await findOnuRowInDb(pool, { olt_id, index, pppoe, customer_name });
+    if (cached) {
+        return {
+            success: true,
+            rx_power: cached.rx_power,
+            status: cached.status,
+            olt_id: cached.olt_id,
+            onu_index: cached.onu_index,
+            source: 'cache',
+            live: false
+        };
     }
 
-    return { success: false, message: 'Data redaman ONT belum ditemukan di OLT maupun GenieACS' };
+    return { success: false, message: 'Data redaman ONT tidak ditemukan di OLT' };
 }
 
 module.exports = HiosoOLT;
 module.exports.CDATA_OIDS = CDATA_OIDS;
+module.exports.syncOltById = syncOltById;
 module.exports.syncActiveOlts = syncActiveOlts;
 module.exports.enrichCustomersWithOnuSignal = enrichCustomersWithOnuSignal;
 module.exports.getRealtimeOnuInfo = getRealtimeOnuInfo;

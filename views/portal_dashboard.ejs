@@ -84,6 +84,13 @@
         
         .toast { position:fixed; bottom:100px; left:20px; right:20px; background:var(--bg); border:1px solid var(--border); border-radius:14px; padding:14px 20px; z-index:9999; display:none; font-size:14px; text-align:center; box-shadow:0 8px 24px rgba(0,0,0,0.5); }
         .toast.show { display:block; }
+
+        /* Dedicated Payment Tab */
+        .pay-header { display:flex; align-items:center; gap:12px; margin:8px 0 16px; }
+        .btn-back { width:auto; padding:8px 14px; font-size:13px; border-radius:10px; background:var(--card); border:1px solid var(--border); color:var(--text); cursor:pointer; display:inline-flex; align-items:center; gap:6px; font-family:'Outfit',sans-serif; font-weight:600; }
+        .pay-summary { background:linear-gradient(135deg,rgba(59,130,246,0.16),rgba(139,92,246,0.1)); border:1px solid var(--border); border-radius:18px; padding:16px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center; gap:12px; }
+        .channel-card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:14px 12px; text-align:center; cursor:pointer; transition:all 0.2s; display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:100px; }
+        .channel-card:hover, .channel-card:active { border-color:var(--primary); transform:translateY(-2px); background:rgba(59,130,246,0.12); }
     </style>
 </head>
 <body>
@@ -173,7 +180,7 @@
                     </div>
                     <% if (inv.status === 'unpaid') { %>
                         <% if (paymentGateway !== 'manual') { %>
-                            <button class="btn btn-primary btn-pay" onclick="payInvoice(<%= inv.id %>)">
+                            <button class="btn btn-primary btn-pay" onclick="payInvoice(<%= inv.id %>, '<%= new Date(inv.due_date).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }) %>', <%= parseFloat(inv.amount) %>, 'home')">
                                 <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/></svg>
                                 Bayar Online
                             </button>
@@ -259,7 +266,7 @@
                 </div>
                 <% } else { %>
                     <% if (paymentGateway !== 'manual') { %>
-                    <button class="btn btn-primary btn-pay" onclick="payInvoice(<%= inv.id %>)">
+                    <button class="btn btn-primary btn-pay" onclick="payInvoice(<%= inv.id %>, '<%= new Date(inv.due_date).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }) %>', <%= parseFloat(inv.amount) %>, 'billing')">
                         <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/></svg>
                         Bayar Online
                     </button>
@@ -363,41 +370,52 @@
             <a href="/portal/logout" class="btn" style="margin-top:30px;background:rgba(239,68,68,0.1);color:var(--danger);border:1px solid rgba(239,68,68,0.2)">Keluar dari Portal</a>
         </div>
 
+        <!-- Section: PAYMENT (Dedicated Tab for Bank / E-Wallet / QRIS Selection) -->
+        <div id="section-payment" class="page-section">
+            <div class="pay-header">
+                <button type="button" class="btn-back" onclick="closePaymentTab()">
+                    <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M15 19l-7-7 7-7"/></svg>
+                    Kembali
+                </button>
+                <div style="font-size:17px; font-weight:700;">Pilih Pembayaran</div>
+            </div>
+            <div class="pay-summary">
+                <div>
+                    <div style="font-size:11px; color:var(--muted); text-transform:uppercase;" id="payInvNumber">Tagihan</div>
+                    <div style="font-size:14px; font-weight:600; margin-top:2px;" id="payInvPeriod">-</div>
+                </div>
+                <div style="text-align:right;">
+                    <div style="font-size:11px; color:var(--muted);">Total Bayar</div>
+                    <div style="font-size:16px; font-weight:800; color:var(--primary);" id="payInvAmount">Rp 0</div>
+                </div>
+            </div>
+            <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">Pilih Bank Virtual Account, QRIS, atau E-Wallet:</div>
+            <div id="paymentChannels" style="display:grid; grid-template-columns:1fr 1fr; gap:10px; padding-bottom:16px;">
+                <div style="grid-column:1/-1; text-align:center; padding:24px; color:var(--muted);">Memuat metode pembayaran...</div>
+            </div>
+        </div>
+
         <!-- Bottom Navigation -->
         <div class="bottom-nav">
-            <div class="nav-item active" onclick="showSection('home')">
+            <div class="nav-item active" data-section="home" onclick="showSection('home', this)">
                 <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"/></svg>
                 <span>Beranda</span>
             </div>
-            <div class="nav-item" onclick="showSection('billing')">
+            <div class="nav-item" data-section="billing" onclick="showSection('billing', this)">
                 <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
                 <span>Tagihan</span>
             </div>
-            <div class="nav-item" onclick="loadWifi(); showSection('wifi')">
+            <div class="nav-item" data-section="wifi" onclick="loadWifi(); showSection('wifi', this)">
                 <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.758 9.172c5.623-5.623 14.86-5.623 20.484 0"/></svg>
                 <span>WiFi</span>
             </div>
-            <div class="nav-item" onclick="showSection('support')">
+            <div class="nav-item" data-section="support" onclick="showSection('support', this)">
                 <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M18.364 5.636l-3.536 3.536m0 5.656l3.536 3.536M9.172 9.172L5.636 5.636m3.536 9.192l-3.536 3.536M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-5 0a4 4 0 11-8 0 4 4 0 018 0z"/></svg>
                 <span>Bantuan</span>
             </div>
-            <div class="nav-item" onclick="showSection('profile')">
+            <div class="nav-item" data-section="profile" onclick="showSection('profile', this)">
                 <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"/></svg>
                 <span>Akun</span>
-            </div>
-        </div>
-    </div>
-
-    <!-- Payment Method Modal -->
-    <div id="paymentModal" class="overlay" style="display:none; z-index:2000;">
-        <div class="modal" style="position:relative; margin:20px; width:calc(100% - 40px);">
-            <div class="modal-header">
-                <h3 class="modal-title">Pilih Pembayaran</h3>
-                <button class="close-btn" onclick="document.getElementById('paymentModal').style.display='none'">×</button>
-            </div>
-            <div id="paymentChannels" style="display:grid; grid-template-columns:1fr 1fr; gap:10px; max-height:400px; overflow-y:auto; padding-bottom:10px;">
-                <!-- Channels will be loaded here -->
-                <div style="grid-column:1/-1; text-align:center; padding:20px; color:var(--muted);">Memuat metode pembayaran...</div>
             </div>
         </div>
     </div>
@@ -409,40 +427,56 @@
     const PAYMENT_GATEWAY = '<%= paymentGateway %>';
     const CSRF_TOKEN = '<%= csrfToken %>';
     let currentInvoiceId = null;
+    let lastSectionId = 'home';
 
-    function showSection(id) {
+    function showSection(id, navEl) {
+        const section = document.getElementById('section-' + id);
+        if (!section) return;
         document.querySelectorAll('.page-section').forEach(s => s.classList.remove('active'));
-        document.getElementById('section-' + id).classList.add('active');
+        section.classList.add('active');
+        if (id !== 'payment') lastSectionId = id;
         document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
-        event.currentTarget.classList.add('active');
-        window.scrollTo(0,0);
+        const targetNav = navEl || document.querySelector(`.nav-item[data-section="${id}"]`) || document.querySelector(`.nav-item[data-section="${lastSectionId}"]`);
+        if (targetNav) targetNav.classList.add('active');
+        window.scrollTo(0, 0);
     }
 
-    async function payInvoice(invoiceId) {
-        currentInvoiceId = invoiceId;
+    function closePaymentTab() {
+        showSection(lastSectionId || 'billing');
+    }
 
-        // Tripay: show channel selection modal
+    async function payInvoice(invoiceId, periodLabel, amountVal, sourceSection) {
+        currentInvoiceId = invoiceId;
+        if (sourceSection) lastSectionId = sourceSection;
+
+        // Tripay: open dedicated Payment Tab (no modal scroll needed)
         if (PAYMENT_GATEWAY === 'tripay') {
-            const modal = document.getElementById('paymentModal');
+            document.getElementById('payInvNumber').textContent = 'Invoice #' + String(invoiceId).padStart(6, '0');
+            document.getElementById('payInvPeriod').textContent = periodLabel ? ('Periode ' + periodLabel) : '-';
+            document.getElementById('payInvAmount').textContent = 'Rp ' + (parseFloat(amountVal || 0)).toLocaleString('id-ID');
+
             const channelList = document.getElementById('paymentChannels');
-            modal.style.display = 'flex';
-            channelList.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:20px; color:var(--muted);">⏳ Memuat metode pembayaran...</div>';
+            channelList.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:24px; color:var(--muted);">⏳ Memuat metode pembayaran...</div>';
+            showSection('payment');
+
             try {
                 const res = await fetch('/portal/payment-channels');
                 const d = await res.json();
                 if (d.success) {
                     channelList.innerHTML = '';
-                    d.data.forEach(c => {
-                        if(!c.active) return;
+                    const activeChannels = (d.data || []).filter(c => c.active);
+                    if (activeChannels.length === 0) {
+                        channelList.innerHTML = '<div style="grid-column:1/-1; color:var(--muted); padding:20px; text-align:center;">Belum ada metode pembayaran aktif</div>';
+                        return;
+                    }
+                    activeChannels.forEach(c => {
                         const card = document.createElement('div');
-                        card.className = 'info-card';
-                        card.style.cursor = 'pointer';
-                        card.style.padding = '12px';
+                        card.className = 'channel-card';
                         card.onclick = () => confirmPayment(c.code);
                         card.innerHTML = `
-                            <img src="${c.icon_url}" alt="${c.name}" style="height:24px; margin-bottom:8px;">
-                            <div style="font-size:12px; font-weight:700;">${c.name}</div>
-                            <div style="font-size:10px; color:var(--muted); margin-top:2px;">Biaya: ${c.total_fee.flat > 0 ? 'Rp '+parseFloat(c.total_fee.flat).toLocaleString('id-ID') : c.total_fee.percent+'%'}</div>
+                            <img src="${c.icon_url}" alt="${c.name}" style="height:26px; max-width:90%; object-fit:contain; margin-bottom:8px;">
+                            <div style="font-size:12px; font-weight:700; line-height:1.3;">${c.name}</div>
+                            <div style="font-size:10px; color:var(--muted); margin-top:4px;">Biaya: ${c.total_fee.flat > 0 ? 'Rp '+parseFloat(c.total_fee.flat).toLocaleString('id-ID') : c.total_fee.percent+'%'}</div>
                         `;
                         channelList.appendChild(card);
                     });
@@ -459,7 +493,6 @@
     }
 
     async function confirmPayment(methodCode) {
-        document.getElementById('paymentModal').style.display = 'none';
         showToast('⏳ Membuat pesanan...', 'success');
         try {
             const res = await fetch(`/portal/pay/${currentInvoiceId}`, {

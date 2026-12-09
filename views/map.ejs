@@ -571,7 +571,7 @@
         const layer = e.popup._source;
         if (layer && layer.options && layer.options.customerData) {
             const c = layer.options.customerData;
-            if ((c.olt_id && c.onu_index) || c.pppoe_username) {
+            if ((c.olt_id && c.onu_index) || c.pppoe_username || c.name) {
                 const el = document.getElementById('rx-map-' + c.id);
                 if (el) {
                     el.innerHTML = `Redaman: <i class="fas fa-circle-notch fa-spin"></i> Sync...`;
@@ -582,6 +582,7 @@
                             params.set('index', c.onu_index);
                         }
                         if (c.pppoe_username) params.set('pppoe', c.pppoe_username);
+                        if (c.name) params.set('name', c.name);
 
                         const res = await fetch(`/api/onu-info?${params.toString()}`);
                         const d = await res.json();

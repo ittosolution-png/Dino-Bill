@@ -152,8 +152,16 @@
                             <div>
                                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
                                     <span style="font-size:11px; color:var(--muted);">RX Power</span>
-                                    <button class="btn-refresh-onu" onclick="refreshOnu('<%= c.id %>', '<%= c.olt_id || '' %>', '<%= c.onu_index || '' %>', '<%= (c.pppoe_username || '').replace(/'/g, '') %>')" style="background:none; border:none; padding:0; color:var(--primary); cursor:pointer;">
-                                        <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                                    <button type="button" class="btn-refresh-onu"
+                                        data-id="<%= c.id %>"
+                                        data-olt="<%= c.olt_id || '' %>"
+                                        data-index="<%= c.onu_index || '' %>"
+                                        data-pppoe="<%= c.pppoe_username || '' %>"
+                                        data-name="<%= c.name || '' %>"
+                                        onclick="refreshOnu(this)"
+                                        title="Sync dari OLT"
+                                        style="background:none; border:none; padding:2px 4px; color:var(--primary); cursor:pointer;">
+                                        <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
                                     </button>
                                 </div>
                                 <div id="rx-val-<%= c.id %>" style="font-size:14px; font-weight:700; color:<%= parseFloat(c.rx_power) < -27 ? '#EF4444' : '#10B981' %>">
@@ -514,7 +522,7 @@
                 const layer = e.popup._source;
                 if (layer && layer.options && layer.options.customerData) {
                     const c = layer.options.customerData;
-                    if ((c.olt_id && c.onu_index) || c.pppoe_username) {
+                    if ((c.olt_id && c.onu_index) || c.pppoe_username || c.name) {
                         const el = document.getElementById('rx-tech-' + c.id);
                         if (el) {
                             el.innerHTML = `Redaman: <i class="fas fa-circle-notch fa-spin"></i> Sync...`;
@@ -525,6 +533,7 @@
                                     params.set('index', c.onu_index);
                                 }
                                 if (c.pppoe_username) params.set('pppoe', c.pppoe_username);
+                                if (c.name) params.set('name', c.name);
 
                                 const res = await fetch(`/api/onu-info?${params.toString()}`);
                                 const d = await res.json();
@@ -648,24 +657,32 @@
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         }
 
-        async function refreshOnu(id, oltId, index, pppoe) {
+        async function refreshOnu(btn) {
+            const id = btn.dataset.id;
+            const oltId = btn.dataset.olt || '';
+            const index = btn.dataset.index || '';
+            const pppoe = btn.dataset.pppoe || '';
+            const name = btn.dataset.name || '';
             const el = document.getElementById('rx-val-' + id);
             const statusEl = document.getElementById('status-val-' + id);
-            el.textContent = '⏳ ...';
+            btn.disabled = true;
+            el.textContent = '⏳ Sync OLT...';
             try {
                 const params = new URLSearchParams({ refresh: '1', force: '1' });
-                if (oltId && index) {
-                    params.set('olt_id', oltId);
-                    params.set('index', index);
-                }
+                if (oltId) params.set('olt_id', oltId);
+                if (index) params.set('index', index);
                 if (pppoe) params.set('pppoe', pppoe);
+                if (name) params.set('name', name);
                 const res = await fetch(`/api/onu-info?${params.toString()}`);
                 const d = await res.json();
                 if (d.success) {
+                    if (d.olt_id) btn.dataset.olt = d.olt_id;
+                    if (d.onu_index) btn.dataset.index = d.onu_index;
                     el.textContent = d.rx_power + ' dBm';
                     const rx = parseFloat(d.rx_power);
                     el.style.color = (isNaN(rx) || rx < -27 || rx > -8) ? '#EF4444' : '#10B981';
                     if (statusEl && d.status) statusEl.textContent = d.status;
+                    showToast('Redaman ONT diperbarui dari OLT', 'success');
                 } else { 
                     el.textContent = 'Gagal';
                     showToast(d.message, 'error'); 
@@ -673,6 +690,8 @@
             } catch (e) { 
                 el.textContent = 'Timeout';
                 showToast('Failed: ' + e.message, 'error'); 
+            } finally {
+                btn.disabled = false;
             }
         }
 
