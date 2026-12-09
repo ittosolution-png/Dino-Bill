@@ -393,6 +393,7 @@ router.get('/', requirePortalAuth, async (req, res) => {
         settingsRows.forEach(r => settings[r.setting_key] = r.setting_value);
 
         const paymentGateway = settings.payment_gateway || 'manual';
+        const portalLoginMode = settings.portal_login_mode || 'password';
         const company = {
             company_name: settings.company_name || 'Dino-Net',
             company_phone: settings.company_phone || '',
@@ -411,7 +412,7 @@ router.get('/', requirePortalAuth, async (req, res) => {
 
         res.render('portal_dashboard', {
             user: req.session, customer, invoices, unpaidCount, unpaidTotal,
-            paymentGateway, company, activeAds, csrfToken: generateCsrfToken(req)
+            paymentGateway, portalLoginMode, company, activeAds, csrfToken: generateCsrfToken(req)
         });
     } catch (err) {
         console.error("PORTAL ERROR:", err);
@@ -513,17 +514,21 @@ router.post('/pay/:invoiceId', requirePortalAuth, validateCsrfToken, async (req,
 router.post('/change-password', requirePortalAuth, validateCsrfToken, async (req, res) => {
     const { current_password, new_password } = req.body;
 
-    // Input validation
-    if (!current_password || !new_password) {
-        return res.json({ success: false, message: 'Password lama dan baru wajib diisi' });
-    }
-    if (new_password.length < 6) {
-        return res.json({ success: false, message: 'Password baru minimal 6 karakter' });
-    }
-
     try {
-        const [[customer]] = await pool.query('SELECT * FROM customers WHERE id=?', [req.session.customerId]);
         const settings = await loadPortalSettings();
+        if ((settings.portal_login_mode || 'password') !== 'password') {
+            return res.json({ success: false, message: 'Fitur ganti password tidak aktif pada mode login saat ini' });
+        }
+
+        // Input validation
+        if (!current_password || !new_password) {
+            return res.json({ success: false, message: 'Password lama dan baru wajib diisi' });
+        }
+        if (new_password.length < 6) {
+            return res.json({ success: false, message: 'Password baru minimal 6 karakter' });
+        }
+
+        const [[customer]] = await pool.query('SELECT * FROM customers WHERE id=?', [req.session.customerId]);
 
         let validPass = false;
         if (!customer.portal_password) {

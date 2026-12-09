@@ -191,7 +191,12 @@ router.post('/api/run-isolir', async (req, res) => {
 // POST - Send WA reminder for unpaid invoices
 router.post('/api/send-reminders', async (req, res) => {
     try {
-        const { notifyReminder } = require('../helpers/notification');
+        const { notifyReminder, getSettings } = require('../helpers/notification');
+        const s = await getSettings(pool, ['wa_delay', 'wa_limit', 'wa_notify_reminder']);
+        if (s.wa_notify_reminder === '0') {
+            return res.json({ success: false, message: 'Pengingat WA (Reminder) sedang dinonaktifkan di Pengaturan → Template WA.' });
+        }
+
         const [unpaidInvoices] = await pool.query(`
             SELECT i.*, c.name, c.phone FROM invoices i
             JOIN customers c ON i.customer_id = c.id
@@ -199,8 +204,6 @@ router.post('/api/send-reminders', async (req, res) => {
             ORDER BY i.due_date ASC
         `);
 
-        const { getSettings } = require('../helpers/notification');
-        const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
         const waLimit = parseInt(s.wa_limit) || 50;
         const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
         let sentCount = 0;
@@ -208,7 +211,8 @@ router.post('/api/send-reminders', async (req, res) => {
         for (const inv of unpaidInvoices) {
             if (sentCount >= waLimit) break;
             const dueStr = new Date(inv.due_date).toLocaleDateString('id-ID');
-            await notifyReminder(pool, inv, inv.amount, dueStr);
+            const sendRes = await notifyReminder(pool, inv, inv.amount, dueStr);
+            if (sendRes && sendRes.skipped) continue;
             sentCount++;
             if (sentCount < unpaidInvoices.length) await new Promise(r => setTimeout(r, waDelay));
         }

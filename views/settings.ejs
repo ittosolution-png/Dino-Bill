@@ -492,10 +492,20 @@
                     </select>
                 </div>
             </div>
-            <div class="form-group"><label><%= t.send_wa_reminder_days %></label>
-                <input type="number" id="reminder_days_before" class="form-control" value="<%=settings.reminder_days_before||3%>" min="1" max="7">
+            <div class="form-group">
+                <label><%= t.send_wa_reminder_days %></label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;">
+                    <span id="billing_reminder_summary" style="font-size:13px;color:var(--muted);">
+                        <% if (settings.wa_notify_reminder === '0') { %>
+                            🔕 Bot Reminder WA: <strong style="color:#EF4444;">Nonaktif</strong> (atur di Tab Template WA)
+                        <% } else { %>
+                            🔔 Aktif: <strong style="color:#10B981;"><%= (settings.reminder_days_before !== undefined ? (settings.reminder_days_before || 'Tidak ada hari dipilih') : '3') %> hari</strong> sebelum jatuh tempo pukul <strong><%= settings.reminder_send_time || '08:00' %> WIB</strong>
+                        <% } %>
+                    </span>
+                    <button type="button" class="btn btn-sm" style="background:rgba(59,130,246,.15);color:var(--primary);border:1px solid rgba(59,130,246,.3)" onclick="showTab('wa_templates')">📝 Atur di Tab Template WA</button>
+                </div>
             </div>
-            <button class="btn btn-primary" onclick="save(['invoice_prefix','default_due_day','auto_generate_day','late_tolerance_days','auto_billing_enabled','auto_isolate_enabled','reminder_days_before'])">💾 <%= t.save %></button>
+            <button class="btn btn-primary" onclick="save(['invoice_prefix','default_due_day','auto_generate_day','late_tolerance_days','auto_billing_enabled','auto_isolate_enabled'])">💾 <%= t.save %></button>
         </div>
 
 
@@ -561,30 +571,109 @@
         </div>
 
         <div id="tab-wa_templates" class="tab-content card" style="display:none">
+            <%
+                const rawReminderDays = settings.reminder_days_before !== undefined ? String(settings.reminder_days_before) : '3';
+                const reminderDaySet = new Set(
+                    rawReminderDays.split(/[,\s;]+/).map(x => parseInt(x, 10)).filter(n => !isNaN(n) && n >= 1 && n <= 31)
+                );
+                const presetDays = [7, 3, 1];
+                const customDays = Array.from(reminderDaySet).filter(n => !presetDays.includes(n)).sort((a, b) => b - a);
+                const waInvEnabled = settings.wa_notify_invoice_created !== '0';
+                const waPayEnabled = settings.wa_notify_payment_received !== '0';
+                const waIsoEnabled = settings.wa_notify_isolation !== '0';
+                const waRemEnabled = settings.wa_notify_reminder !== '0';
+                const reminderSendTime = settings.reminder_send_time || '08:00';
+            %>
             <h2 class="section-title">📝 <%= t.wa_message_templates %></h2>
             <p class="setting-desc"><%= t.template_instruction %></p>
-            
-            <div class="setting-group">
-                <label class="setting-label"><%= t.new_invoice_template %></label>
+
+            <div style="background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28);border-radius:12px;padding:14px 16px;margin-bottom:18px;">
+                <div style="font-size:13px;font-weight:600;color:#FBBF24;margin-bottom:6px;">🛡️ Kontrol Anti-Spam / Anti-Banned WhatsApp</div>
+                <p style="font-size:12px;color:var(--muted);margin:0 0 12px;line-height:1.5;">
+                    Centang notifikasi mana saja yang boleh dikirim otomatis oleh Bot WA. Jika ingin meminimalkan risiko WA terkena spam/banned, nonaktifkan notifikasi massal lain dan aktifkan hanya <b>Reminder H-3</b> sebelum isolir, atau matikan semua agar Bot WA hanya dipakai untuk mengirim <b>OTP Login Pelanggan</b>.
+                </p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm" style="background:rgba(16,185,129,0.15);color:#10B981;border:1px solid rgba(16,185,129,0.35)" onclick="applyWaPreset('h3_only')">🛡️ Hanya Reminder H-3 (Anti-Spam)</button>
+                    <button type="button" class="btn btn-sm" style="background:rgba(239,68,68,0.12);color:#F87171;border:1px solid rgba(239,68,68,0.3)" onclick="applyWaPreset('otp_only')">🔐 Khusus OTP Saja (Matikan Semua)</button>
+                    <button type="button" class="btn btn-sm" style="background:rgba(59,130,246,0.12);color:#60A5FA;border:1px solid rgba(59,130,246,0.3)" onclick="applyWaPreset('all')">✅ Aktifkan Semua</button>
+                </div>
+            </div>
+
+            <div class="setting-group" style="padding:14px;border:1px solid var(--border);border-radius:12px;margin-bottom:14px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+                    <label class="setting-label" style="margin:0;"><%= t.new_invoice_template %></label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500;">
+                        <input type="checkbox" id="wa_notify_invoice_created" value="1" <%= waInvEnabled ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:17px;height:17px;">
+                        <span>Aktifkan Kirim WA</span>
+                    </label>
+                </div>
                 <textarea id="msg_invoice_created" class="form-control" rows="5"><%=settings.msg_invoice_created||'📄 *Tagihan Baru*\n\nYth. {name},\nTagihan internet Anda telah diterbitkan.\n\n💰 Nominal: Rp {amount}\n📅 Jatuh Tempo: {due_date}\n\nSegera lakukan pembayaran sebelum jatuh tempo.\n\n{company}'%></textarea>
             </div>
 
-            <div class="setting-group">
-                <label class="setting-label"><%= t.payment_received_template %></label>
+            <div class="setting-group" style="padding:14px;border:1px solid var(--border);border-radius:12px;margin-bottom:14px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+                    <label class="setting-label" style="margin:0;"><%= t.payment_received_template %></label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500;">
+                        <input type="checkbox" id="wa_notify_payment_received" value="1" <%= waPayEnabled ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:17px;height:17px;">
+                        <span>Aktifkan Kirim WA</span>
+                    </label>
+                </div>
                 <textarea id="msg_payment_received" class="form-control" rows="5"><%=settings.msg_payment_received||'✅ *Pembayaran Diterima*\n\nYth. {name},\nPembayaran Anda senilai Rp {amount} telah kami terima.\n\nTerima kasih atas pembayaran Anda.\n\n{company}'%></textarea>
             </div>
 
-            <div class="setting-group">
-                <label class="setting-label"><%= t.isolation_template %></label>
+            <div class="setting-group" style="padding:14px;border:1px solid var(--border);border-radius:12px;margin-bottom:14px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+                    <label class="setting-label" style="margin:0;"><%= t.isolation_template %></label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500;">
+                        <input type="checkbox" id="wa_notify_isolation" value="1" <%= waIsoEnabled ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:17px;height:17px;">
+                        <span>Aktifkan Kirim WA</span>
+                    </label>
+                </div>
                 <textarea id="msg_isolation" class="form-control" rows="5"><%=settings.msg_isolation||'⚠️ *Layanan Diisolir*\n\nYth. {name},\nLayanan internet Anda telah diisolir karena tagihan belum terbayar.\n\nSegera lakukan pembayaran untuk mengaktifkan kembali layanan.\n\n{company}'%></textarea>
             </div>
 
-            <div class="setting-group">
-                <label class="setting-label"><%= t.reminder_template %></label>
+            <div class="setting-group" style="padding:14px;border:1px solid var(--border);border-radius:12px;margin-bottom:16px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+                    <label class="setting-label" style="margin:0;"><%= t.reminder_template %></label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:500;">
+                        <input type="checkbox" id="wa_notify_reminder" value="1" <%= waRemEnabled ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:17px;height:17px;">
+                        <span>Aktifkan Bot Reminder WA</span>
+                    </label>
+                </div>
+
+                <div id="wa_reminder_schedule_box" style="background:rgba(59,130,246,0.06);border:1px solid rgba(59,130,246,0.2);border-radius:10px;padding:12px 14px;margin-bottom:12px;">
+                    <div style="font-size:12px;font-weight:600;margin-bottom:8px;color:var(--primary);">⏰ Jadwal & Hari Pengingat (Sebelum Jatuh Tempo / Isolir)</div>
+                    <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
+                            <input type="checkbox" class="reminder-day-cb" value="7" <%= reminderDaySet.has(7) ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:16px;height:16px;">
+                            <span>7 Hari Sebelum (H-7)</span>
+                        </label>
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
+                            <input type="checkbox" class="reminder-day-cb" value="3" <%= reminderDaySet.has(3) ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:16px;height:16px;">
+                            <span>3 Hari Sebelum (H-3)</span>
+                        </label>
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;">
+                            <input type="checkbox" class="reminder-day-cb" value="1" <%= reminderDaySet.has(1) ? 'checked' : '' %> onchange="syncWaTemplateUI()" style="width:16px;height:16px;">
+                            <span>1 Hari Sebelum (H-1)</span>
+                        </label>
+                    </div>
+                    <div class="form-row" style="margin-bottom:8px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label style="font-size:12px;">Hari Tambahan (Opsional, pisahkan koma)</label>
+                            <input type="text" id="reminder_days_custom" class="form-control" value="<%= customDays.join(',') %>" placeholder="Contoh: 5,2" oninput="syncWaTemplateUI()">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;max-width:200px;">
+                            <label style="font-size:12px;">Jam Kirim Reminder (WIB)</label>
+                            <input type="time" id="reminder_send_time" class="form-control" value="<%= reminderSendTime %>" onchange="syncWaTemplateUI()">
+                        </div>
+                    </div>
+                    <div id="wa_reminder_summary" style="font-size:12px;color:var(--muted);"></div>
+                </div>
+
                 <textarea id="msg_reminder" class="form-control" rows="5"><%=settings.msg_reminder||'🔔 *Pengingat Tagihan*\n\nYth. {name},\nTagihan internet Anda senilai Rp {amount} akan segera jatuh tempo pada {due_date}.\n\nSegera lakukan pembayaran untuk menghindari pemutusan layanan.\n\n{company}'%></textarea>
             </div>
 
-            <button class="btn btn-primary" onclick="save(['msg_invoice_created','msg_payment_received','msg_isolation','msg_reminder'])">💾 <%= t.save_templates %></button>
+            <button type="button" class="btn btn-primary" onclick="saveWaTemplates()">💾 <%= t.save_templates %></button>
         </div>
 
         <div id="tab-import" class="tab-content card" style="display:none">
@@ -735,11 +824,12 @@
 .tab-btn:hover{color:var(--text)}
 </style>
 <script>
-function showTab(name){
+function showTab(name, btnEl){
     document.querySelectorAll('.tab-content').forEach(t=>t.style.display='none');
     document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
     document.getElementById('tab-'+name).style.display='block';
-    event.target.classList.add('active');
+    const targetBtn = btnEl || (typeof event !== 'undefined' && event && event.target && event.target.classList && event.target.classList.contains('tab-btn') ? event.target : document.querySelector(`.tab-btn[onclick*="showTab('${name}')"]`));
+    if (targetBtn) targetBtn.classList.add('active');
     if (name === 'wa') checkWAStatus(true);
 }
 async function save(keys){
@@ -1048,6 +1138,7 @@ document.addEventListener('DOMContentLoaded', () => {
     
     toggleWAFields();
     syncPortalModeUI();
+    syncWaTemplateUI();
     setInterval(() => checkWAStatus(false), 2500);
     checkWAStatus(true);
     if(document.getElementById('tripay_api_key').value) testTripay(true);
@@ -1505,6 +1596,106 @@ async function savePortalSettings() {
         body: JSON.stringify(payload)
     });
     const d = await res.json();
+    showToast(d.message, d.success ? 'success' : 'error');
+}
+
+function collectReminderDays() {
+    const set = new Set();
+    document.querySelectorAll('.reminder-day-cb:checked').forEach(cb => {
+        const n = parseInt(cb.value, 10);
+        if (!isNaN(n) && n >= 1 && n <= 31) set.add(n);
+    });
+    const customEl = document.getElementById('reminder_days_custom');
+    if (customEl && customEl.value.trim()) {
+        customEl.value.split(/[,\s;]+/).forEach(part => {
+            const n = parseInt(part, 10);
+            if (!isNaN(n) && n >= 1 && n <= 31) set.add(n);
+        });
+    }
+    return Array.from(set).sort((a, b) => b - a);
+}
+
+function syncWaTemplateUI() {
+    const remEnabledEl = document.getElementById('wa_notify_reminder');
+    const boxEl = document.getElementById('wa_reminder_schedule_box');
+    const summaryEl = document.getElementById('wa_reminder_summary');
+    const timeEl = document.getElementById('reminder_send_time');
+    const billingSummaryEl = document.getElementById('billing_reminder_summary');
+    if (!remEnabledEl || !boxEl || !summaryEl) return;
+
+    const enabled = remEnabledEl.checked;
+    boxEl.style.opacity = enabled ? '1' : '0.5';
+
+    const days = collectReminderDays();
+    const sendTime = (timeEl && timeEl.value) ? timeEl.value : '08:00';
+
+    if (!enabled) {
+        summaryEl.innerHTML = '🔕 <strong style="color:#EF4444;">Bot Reminder WA Dinonaktifkan</strong> (tidak ada pengingat otomatis yang dikirim).';
+        if (billingSummaryEl) billingSummaryEl.innerHTML = '🔕 Bot Reminder WA: <strong style="color:#EF4444;">Nonaktif</strong> (atur di Tab Template WA)';
+    } else if (days.length === 0) {
+        summaryEl.innerHTML = '⚠️ <strong style="color:#F59E0B;">Belum ada hari dipilih</strong> (reminder tidak akan dikirim sampai minimal 1 hari dicentang).';
+        if (billingSummaryEl) billingSummaryEl.innerHTML = '⚠️ Aktif tapi belum ada hari dipilih (atur di Tab Template WA)';
+    } else {
+        const label = days.map(d => 'H-' + d).join(', ');
+        summaryEl.innerHTML = `✅ Jadwal aktif: Kirim pada <strong style="color:#10B981;">${label}</strong> pukul <strong>${sendTime} WIB</strong>.`;
+        if (billingSummaryEl) billingSummaryEl.innerHTML = `🔔 Aktif: <strong style="color:#10B981;">${days.join(', ')} hari</strong> sebelum jatuh tempo pukul <strong>${sendTime} WIB</strong>`;
+    }
+}
+
+async function applyWaPreset(mode) {
+    const invEl = document.getElementById('wa_notify_invoice_created');
+    const payEl = document.getElementById('wa_notify_payment_received');
+    const isoEl = document.getElementById('wa_notify_isolation');
+    const remEl = document.getElementById('wa_notify_reminder');
+    const customEl = document.getElementById('reminder_days_custom');
+
+    if (mode === 'h3_only') {
+        invEl.checked = false;
+        payEl.checked = false;
+        isoEl.checked = false;
+        remEl.checked = true;
+        document.querySelectorAll('.reminder-day-cb').forEach(cb => { cb.checked = cb.value === '3'; });
+        if (customEl) customEl.value = '';
+    } else if (mode === 'otp_only') {
+        invEl.checked = false;
+        payEl.checked = false;
+        isoEl.checked = false;
+        remEl.checked = false;
+    } else if (mode === 'all') {
+        invEl.checked = true;
+        payEl.checked = true;
+        isoEl.checked = true;
+        remEl.checked = true;
+        if (collectReminderDays().length === 0) {
+            document.querySelectorAll('.reminder-day-cb').forEach(cb => { cb.checked = cb.value === '3'; });
+        }
+    }
+
+    syncWaTemplateUI();
+    await saveWaTemplates();
+}
+
+async function saveWaTemplates() {
+    const days = collectReminderDays();
+    const payload = {
+        wa_notify_invoice_created: cbVal('wa_notify_invoice_created'),
+        wa_notify_payment_received: cbVal('wa_notify_payment_received'),
+        wa_notify_isolation: cbVal('wa_notify_isolation'),
+        wa_notify_reminder: cbVal('wa_notify_reminder'),
+        reminder_days_before: days.join(','),
+        reminder_send_time: (document.getElementById('reminder_send_time')?.value || '08:00').trim(),
+        msg_invoice_created: document.getElementById('msg_invoice_created')?.value || '',
+        msg_payment_received: document.getElementById('msg_payment_received')?.value || '',
+        msg_isolation: document.getElementById('msg_isolation')?.value || '',
+        msg_reminder: document.getElementById('msg_reminder')?.value || ''
+    };
+    const res = await fetch('/settings/api/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    const d = await res.json();
+    syncWaTemplateUI();
     showToast(d.message, d.success ? 'success' : 'error');
 }
 

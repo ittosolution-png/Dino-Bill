@@ -2,10 +2,9 @@
  * Billing Helper - Shared billing logic
  * Extracted to eliminate duplication across routes/billing.js, routes/customers.js, helpers/payment.js
  */
-const { notifyInvoiceCreated } = require('./notification');
+const { notifyInvoiceCreated, notifyReminder, getSettings, parseReminderDays } = require('./notification');
 const { logActivity } = require('./logger');
-const { getSettings } = require('./notification');
-const { isOnOrAfter25thJakarta } = require('./date');
+const { isOnOrAfter25thJakarta, getNowJakarta } = require('./date');
 
 /**
  * Generate next rolling invoice for a customer
@@ -172,9 +171,10 @@ async function processPaymentSuccess(pool, invoiceId, paymentMethod, appLocals, 
 async function generateBulkInvoices(pool, session, reqIp) {
     const month = new Date().getMonth() + 1;
     const year = new Date().getFullYear();
-    const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
+    const s = await getSettings(pool, ['wa_delay', 'wa_limit', 'wa_notify_invoice_created']);
     const waLimit = parseInt(s.wa_limit) || 50;
     const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
+    const allowWA = s.wa_notify_invoice_created !== '0';
     let sentCount = 0;
     let created = 0;
 
@@ -199,8 +199,8 @@ async function generateBulkInvoices(pool, session, reqIp) {
             );
             created++;
 
-            // Send WA notification only if within limit, but always notify Telegram
-            const canSendWA = sentCount < waLimit;
+            // Send WA notification only if enabled & within limit, but always notify Telegram
+            const canSendWA = allowWA && sentCount < waLimit;
             await notifyInvoiceCreated(pool, c, c.package_price || 0, dueDate, { wa: canSendWA, tg: true });
 
             if (canSendWA) {
@@ -231,9 +231,10 @@ async function generateBulkInvoices(pool, session, reqIp) {
 async function runAutoIsolation(pool, appLocals, session, reqIp) {
     const { isolateCustomer } = require('./customer_status');
     const { notifyIsolation } = require('./notification');
-    const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
+    const s = await getSettings(pool, ['wa_delay', 'wa_limit', 'wa_notify_isolation']);
     const waLimit = parseInt(s.wa_limit) || 50;
     const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
+    const allowWA = s.wa_notify_isolation !== '0';
     let sentCount = 0;
     let count = 0;
 
@@ -251,7 +252,7 @@ async function runAutoIsolation(pool, appLocals, session, reqIp) {
                 count++;
                 const [[cust]] = await pool.query("SELECT * FROM customers WHERE id = ?", [row.customer_id]);
                 if (cust) {
-                    const canSendWA = sentCount < waLimit;
+                    const canSendWA = allowWA && sentCount < waLimit;
                     await notifyIsolation(pool, cust, { wa: canSendWA, tg: true });
                     if (canSendWA) {
                         sentCount++;
@@ -270,9 +271,58 @@ async function runAutoIsolation(pool, appLocals, session, reqIp) {
     return { success: true, count, message: `Auto-isolir selesai. ${count} pelanggan baru diisolir` };
 }
 
+/**
+ * Send scheduled WhatsApp reminders for unpaid invoices matching configured days before due date
+ */
+async function runScheduledReminders(pool) {
+    const s = await getSettings(pool, ['wa_notify_reminder', 'reminder_days_before', 'wa_delay', 'wa_limit']);
+    if (s.wa_notify_reminder === '0') {
+        return { success: true, skipped: true, reason: 'disabled', sentCount: 0, days: [] };
+    }
+
+    const days = parseReminderDays(s.reminder_days_before);
+    if (days.length === 0) {
+        return { success: true, skipped: true, reason: 'no_days', sentCount: 0, days: [] };
+    }
+
+    const baseJakarta = getNowJakarta();
+    const targetDates = days.map(d => {
+        const dt = new Date(baseJakarta);
+        dt.setDate(dt.getDate() + d);
+        return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    });
+
+    const [upcoming] = await pool.query(
+        `SELECT i.*, c.name, c.phone FROM invoices i
+         JOIN customers c ON i.customer_id = c.id
+         WHERE i.status = 'unpaid' AND DATE(i.due_date) IN (?)
+         AND c.phone IS NOT NULL AND c.phone != ''
+         ORDER BY i.due_date ASC`,
+        [targetDates]
+    );
+
+    const waLimit = parseInt(s.wa_limit) || 50;
+    const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
+    let sentCount = 0;
+
+    for (const inv of upcoming) {
+        if (sentCount >= waLimit) break;
+        const dueStr = new Date(inv.due_date).toLocaleDateString('id-ID');
+        const res = await notifyReminder(pool, inv, inv.amount, dueStr);
+        if (res && res.skipped) continue;
+        sentCount++;
+        if (sentCount < waLimit && sentCount < upcoming.length) {
+            await new Promise(r => setTimeout(r, waDelay));
+        }
+    }
+
+    return { success: true, skipped: false, sentCount, days, targetDates };
+}
+
 module.exports = {
     generateRollingInvoice,
     processPaymentSuccess,
     generateBulkInvoices,
-    runAutoIsolation
+    runAutoIsolation,
+    runScheduledReminders
 };

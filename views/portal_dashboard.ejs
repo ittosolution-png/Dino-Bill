@@ -358,6 +358,7 @@
                 </form>
             </div>
 
+            <% if ((typeof portalLoginMode === 'undefined' ? 'password' : portalLoginMode) === 'password') { %>
             <div class="section-title">Ganti Password Portal</div>
             <div class="info-card">
                 <form id="pwForm">
@@ -366,6 +367,7 @@
                     <button type="submit" class="btn btn-primary">Simpan Password</button>
                 </form>
             </div>
+            <% } %>
 
             <a href="/portal/logout" class="btn" style="margin-top:30px;background:rgba(239,68,68,0.1);color:var(--danger);border:1px solid rgba(239,68,68,0.2)">Keluar dari Portal</a>
         </div>
@@ -569,19 +571,22 @@
         showToast(d.message, d.success ? 'success' : 'error');
     });
 
-    document.getElementById('pwForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const current_password = document.getElementById('curPw').value;
-        const new_password = document.getElementById('newPw').value;
-        const res = await fetch('/portal/change-password', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
-            body: JSON.stringify({ current_password, new_password })
+    const pwForm = document.getElementById('pwForm');
+    if (pwForm) {
+        pwForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const current_password = document.getElementById('curPw').value;
+            const new_password = document.getElementById('newPw').value;
+            const res = await fetch('/portal/change-password', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'x-csrf-token': CSRF_TOKEN},
+                body: JSON.stringify({ current_password, new_password })
+            });
+            const d = await res.json();
+            showToast(d.message, d.success ? 'success' : 'error');
+            if (d.success) e.target.reset();
         });
-        const d = await res.json();
-        showToast(d.message, d.success ? 'success' : 'error');
-        if (d.success) e.target.reset();
-    });
+    }
 
     async function loadWifi() {
         const ssidInput = document.getElementById('wifi_ssid');

@@ -189,29 +189,78 @@ async function sendTelegramPppoe(pool, message) {
 }
 
 /**
+ * Parse comma-separated reminder days (e.g. "7,3,1") into unique descending positive integers (1..31)
+ */
+function parseReminderDays(rawValue) {
+    if (rawValue === undefined || rawValue === null) return [3];
+    const trimmed = String(rawValue).trim();
+    if (!trimmed) return [];
+    const unique = new Set();
+    trimmed.split(/[,\s;]+/).forEach(part => {
+        const n = parseInt(part, 10);
+        if (Number.isInteger(n) && n >= 1 && n <= 31) {
+            unique.add(n);
+        }
+    });
+    return Array.from(unique).sort((a, b) => b - a);
+}
+
+/**
+ * Validate and normalize HH:MM schedule time (defaults to '08:00')
+ */
+function normalizeReminderTime(rawTime) {
+    const str = String(rawTime || '').trim();
+    const match = /^(\d{1,2}):(\d{2})$/.exec(str);
+    if (!match) return '08:00';
+    const hour = parseInt(match[1], 10);
+    const minute = parseInt(match[2], 10);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return '08:00';
+    return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+/**
+ * Send a WhatsApp notification using a configured template and toggle key
+ */
+async function sendTemplatedWA(pool, toggleKey, templateKey, defaultTemplate, customer, vars = {}) {
+    if (!customer || !customer.phone) {
+        return { success: false, skipped: true, reason: 'no_phone' };
+    }
+    const keys = ['company_name', templateKey, toggleKey];
+    const s = await getSettings(pool, keys);
+    if (s[toggleKey] === '0') {
+        console.log(`[WA] Skipped ${templateKey} for ${customer.phone} (${toggleKey}=0)`);
+        return { success: false, skipped: true, reason: 'disabled' };
+    }
+    const companyName = s.company_name || 'Dino-Bill ISP';
+    let msg = (s[templateKey] && String(s[templateKey]).trim()) ? s[templateKey] : defaultTemplate;
+    msg = msg.replace(/{name}/g, customer.name || '')
+             .replace(/{amount}/g, vars.amount || '')
+             .replace(/{due_date}/g, vars.dueDate || '')
+             .replace(/{company}/g, companyName)
+             .replace(/{phone}/g, customer.phone);
+    return await sendWhatsApp(pool, customer.phone, msg);
+}
+
+/**
  * Notify when invoice is created
  */
 async function notifyInvoiceCreated(pool, customer, amount, dueDate, options = {}) {
     const shouldSendWA = options.wa !== false;
     const shouldSendTG = options.tg !== false;
+    let waResult = { success: false, skipped: true };
 
     if (shouldSendWA && customer && customer.phone) {
-        const s = await getSettings(pool, ['company_name', 'msg_invoice_created']);
-        const companyName = s.company_name || 'Dino-Bill ISP';
-        let msg = s.msg_invoice_created || `📄 *Tagihan Baru*\n\nYth. {name},\nTagihan internet Anda telah diterbitkan.\n\n💰 Nominal: Rp {amount}\n📅 Jatuh Tempo: {due_date}\n\nSegera lakukan pembayaran sebelum jatuh tempo untuk menghindari pemutusan layanan.\n\n{company}`;
-        
-        msg = msg.replace(/{name}/g, customer.name || '')
-                 .replace(/{amount}/g, parseFloat(amount).toLocaleString('id-ID'))
-                 .replace(/{due_date}/g, dueDate)
-                 .replace(/{company}/g, companyName)
-                 .replace(/{phone}/g, customer.phone);
-
-        await sendWhatsApp(pool, customer.phone, msg);
+        const defaultMsg = `📄 *Tagihan Baru*\n\nYth. {name},\nTagihan internet Anda telah diterbitkan.\n\n💰 Nominal: Rp {amount}\n📅 Jatuh Tempo: {due_date}\n\nSegera lakukan pembayaran sebelum jatuh tempo untuk menghindari pemutusan layanan.\n\n{company}`;
+        waResult = await sendTemplatedWA(pool, 'wa_notify_invoice_created', 'msg_invoice_created', defaultMsg, customer, {
+            amount: parseFloat(amount).toLocaleString('id-ID'),
+            dueDate
+        });
     }
-    
+
     if (shouldSendTG && customer) {
         await sendTelegram(pool, `📄 Invoice baru: <b>${customer.name || '-'}</b> - Rp ${parseFloat(amount).toLocaleString('id-ID')} (Due: ${dueDate})`);
     }
+    return waResult;
 }
 
 /**
@@ -220,24 +269,20 @@ async function notifyInvoiceCreated(pool, customer, amount, dueDate, options = {
 async function notifyPaymentReceived(pool, customer, amount, options = {}) {
     const shouldSendWA = options.wa !== false;
     const shouldSendTG = options.tg !== false;
+    let waResult = { success: false, skipped: true };
 
     if (shouldSendWA && customer && customer.phone) {
-        const s = await getSettings(pool, ['company_name', 'msg_payment_received']);
-        const companyName = s.company_name || 'Dino-Bill ISP';
-        let msg = s.msg_payment_received || `✅ *Pembayaran Diterima*\n\nYth. {name},\nPembayaran Anda telah kami terima.\n\n💰 Nominal: Rp {amount}\n📅 Tanggal: {due_date}\n\nTerima kasih atas pembayaran Anda.\n\n{company}`;
-        
-        msg = msg.replace(/{name}/g, customer.name || '')
-                 .replace(/{amount}/g, parseFloat(amount).toLocaleString('id-ID'))
-                 .replace(/{due_date}/g, new Date().toLocaleDateString('id-ID'))
-                 .replace(/{company}/g, companyName)
-                 .replace(/{phone}/g, customer.phone);
-
-        await sendWhatsApp(pool, customer.phone, msg);
+        const defaultMsg = `✅ *Pembayaran Diterima*\n\nYth. {name},\nPembayaran Anda telah kami terima.\n\n💰 Nominal: Rp {amount}\n📅 Tanggal: {due_date}\n\nTerima kasih atas pembayaran Anda.\n\n{company}`;
+        waResult = await sendTemplatedWA(pool, 'wa_notify_payment_received', 'msg_payment_received', defaultMsg, customer, {
+            amount: parseFloat(amount).toLocaleString('id-ID'),
+            dueDate: new Date().toLocaleDateString('id-ID')
+        });
     }
-    
+
     if (shouldSendTG && customer) {
         await sendTelegram(pool, `✅ Bayar: <b>${customer.name || '-'}</b> - Rp ${parseFloat(amount).toLocaleString('id-ID')}`);
     }
+    return waResult;
 }
 
 /**
@@ -246,22 +291,17 @@ async function notifyPaymentReceived(pool, customer, amount, options = {}) {
 async function notifyIsolation(pool, customer, options = {}) {
     const shouldSendWA = options.wa !== false;
     const shouldSendTG = options.tg !== false;
+    let waResult = { success: false, skipped: true };
 
     if (shouldSendWA && customer && customer.phone) {
-        const s = await getSettings(pool, ['company_name', 'company_phone', 'msg_isolation']);
-        const companyName = s.company_name || 'Dino-Bill ISP';
-        let msg = s.msg_isolation || `⚠️ *Layanan Diisolir*\n\nYth. {name},\nLayanan internet Anda telah diisolir karena tagihan belum terbayar.\n\nSilahkan segera melakukan pembayaran untuk mengaktifkan kembali layanan Anda.\n\n{company}`;
-        
-        msg = msg.replace(/{name}/g, customer.name || '')
-                 .replace(/{company}/g, companyName)
-                 .replace(/{phone}/g, customer.phone);
-
-        await sendWhatsApp(pool, customer.phone, msg);
+        const defaultMsg = `⚠️ *Layanan Diisolir*\n\nYth. {name},\nLayanan internet Anda telah diisolir karena tagihan belum terbayar.\n\nSilahkan segera melakukan pembayaran untuk mengaktifkan kembali layanan Anda.\n\n{company}`;
+        waResult = await sendTemplatedWA(pool, 'wa_notify_isolation', 'msg_isolation', defaultMsg, customer);
     }
-    
+
     if (shouldSendTG && customer) {
         await sendTelegram(pool, `⚠️ Isolir: <b>${customer.name || '-'}</b>`);
     }
+    return waResult;
 }
 
 /**
@@ -269,19 +309,14 @@ async function notifyIsolation(pool, customer, options = {}) {
  */
 async function notifyReminder(pool, customer, amount, dueDate, options = {}) {
     const shouldSendWA = options.wa !== false;
-    if (shouldSendWA && customer && customer.phone) {
-        const s = await getSettings(pool, ['company_name', 'msg_reminder']);
-        const companyName = s.company_name || 'Dino-Bill ISP';
-        let msg = s.msg_reminder || `🔔 *Pengingat Tagihan*\n\nYth. {name},\nTagihan internet Anda akan segera jatuh tempo.\n\n💰 Nominal: Rp {amount}\n📅 Jatuh Tempo: {due_date}\n\nSegera lakukan pembayaran untuk menghindari pemutusan layanan.\n\n{company}`;
-
-        msg = msg.replace(/{name}/g, customer.name || '')
-                 .replace(/{amount}/g, parseFloat(amount).toLocaleString('id-ID'))
-                 .replace(/{due_date}/g, dueDate)
-                 .replace(/{company}/g, companyName)
-                 .replace(/{phone}/g, customer.phone);
-
-        await sendWhatsApp(pool, customer.phone, msg);
+    if (!shouldSendWA || !customer || !customer.phone) {
+        return { success: false, skipped: true };
     }
+    const defaultMsg = `🔔 *Pengingat Tagihan*\n\nYth. {name},\nTagihan internet Anda akan segera jatuh tempo.\n\n💰 Nominal: Rp {amount}\n📅 Jatuh Tempo: {due_date}\n\nSegera lakukan pembayaran untuk menghindari pemutusan layanan.\n\n{company}`;
+    return await sendTemplatedWA(pool, 'wa_notify_reminder', 'msg_reminder', defaultMsg, customer, {
+        amount: parseFloat(amount).toLocaleString('id-ID'),
+        dueDate
+    });
 }
 
 /**
@@ -433,5 +468,7 @@ module.exports = {
     notifyPppoeStatusChange,
     notifyTechnicianNewCustomer,
     notifyPaymentProofUploaded,
-    getSettings
+    getSettings,
+    parseReminderDays,
+    normalizeReminderTime
 };

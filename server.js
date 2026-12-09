@@ -548,6 +548,11 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
         ['auto_billing_enabled', '1'],
         ['auto_isolate_enabled', '1'],
         ['reminder_days_before', '3'],
+        ['reminder_send_time', '08:00'],
+        ['wa_notify_invoice_created', '1'],
+        ['wa_notify_payment_received', '1'],
+        ['wa_notify_isolation', '1'],
+        ['wa_notify_reminder', '1'],
         ['auto_generate_day', '1'],
         ['late_tolerance_days', '0'],
         ['invoice_prefix', 'INV'],
@@ -1530,9 +1535,10 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
          WHERE i.status = 'unpaid' AND i.due_date < CURDATE()`
       );
       const { getSettings } = require('./helpers/notification');
-      const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
+      const s = await getSettings(pool, ['wa_delay', 'wa_limit', 'wa_notify_isolation']);
       const waLimit = parseInt(s.wa_limit) || 50;
       const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
+      const allowWA = s.wa_notify_isolation !== '0';
       let sentCount = 0;
       let count = 0;
 
@@ -1545,7 +1551,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
             count++;
             const [[cust]] = await pool.query("SELECT * FROM customers WHERE id=?", [row.customer_id]);
             if (cust) {
-              const canSendWA = sentCount < waLimit;
+              const canSendWA = allowWA && sentCount < waLimit;
               await notifyIsolation(pool, cust, { wa: canSendWA, tg: true });
               if (canSendWA) {
                 sentCount++;
@@ -1567,30 +1573,28 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   });
 
 
-  // Daily at 8 AM: send WA reminder for invoices due in 3 days
-  cron.schedule('0 8 * * *', async () => {
+  // Dynamic Daily Payment Reminder Cron (checks configured HH:MM & days H-7/H-3/H-1/etc.)
+  let lastReminderRunDate = null;
+  cron.schedule('* * * * *', async () => {
     try {
-      console.log('[CRON] Sending payment reminders...');
-      const [upcoming] = await pool.query(
-        `SELECT i.*, c.name, c.phone FROM invoices i
-         JOIN customers c ON i.customer_id = c.id
-         WHERE i.status = 'unpaid' AND i.due_date = DATE_ADD(CURDATE(), INTERVAL 3 DAY)
-         AND c.phone IS NOT NULL AND c.phone != ''`
-      );
-      const { getSettings } = require('./helpers/notification');
-      const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
-      const waLimit = parseInt(s.wa_limit) || 50;
-      const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
-      let sentCount = 0;
+      const { getSettings, normalizeReminderTime } = require('./helpers/notification');
+      const { getNowJakarta } = require('./helpers/date');
+      const { runScheduledReminders } = require('./helpers/billing');
+      const s = await getSettings(pool, ['wa_notify_reminder', 'reminder_send_time']);
+      if (s.wa_notify_reminder === '0') return;
 
-      for (const inv of upcoming) {
-        if (sentCount >= waLimit) break;
-        const dueStr = new Date(inv.due_date).toLocaleDateString('id-ID');
-        await notifyReminder(pool, inv, inv.amount, dueStr);
-        sentCount++;
-        await new Promise(r => setTimeout(r, waDelay));
-      }
-      console.log(`[CRON] Reminders sent: ${sentCount}`);
+      const nowJakarta = getNowJakarta();
+      const todayKey = `${nowJakarta.getFullYear()}-${String(nowJakarta.getMonth() + 1).padStart(2, '0')}-${String(nowJakarta.getDate()).padStart(2, '0')}`;
+      if (lastReminderRunDate === todayKey) return;
+
+      const currentHHMM = `${String(nowJakarta.getHours()).padStart(2, '0')}:${String(nowJakarta.getMinutes()).padStart(2, '0')}`;
+      const targetHHMM = normalizeReminderTime(s.reminder_send_time);
+      if (currentHHMM !== targetHHMM) return;
+
+      lastReminderRunDate = todayKey;
+      console.log(`[CRON] Sending scheduled payment reminders (${targetHHMM} WIB)...`);
+      const res = await runScheduledReminders(pool);
+      console.log(`[CRON] Reminders done: sent=${res.sentCount}, skipped=${res.skipped}, days=${(res.days || []).join(',')}`);
     } catch (e) {
       console.error('[CRON] Reminder error:', e.message);
     }
@@ -1608,9 +1612,10 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
       const year = new Date().getFullYear();
       let created = 0;
       const { getSettings } = require('./helpers/notification');
-      const s = await getSettings(pool, ['wa_delay', 'wa_limit']);
+      const s = await getSettings(pool, ['wa_delay', 'wa_limit', 'wa_notify_invoice_created']);
       const waLimit = parseInt(s.wa_limit) || 50;
       const waDelay = (parseInt(s.wa_delay) || 5) * 1000;
+      const allowWA = s.wa_notify_invoice_created !== '0';
       let sentCount = 0;
 
       for (const c of customers) {
@@ -1626,8 +1631,8 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
             [c.id, c.package_id, c.package_price || 0, dueDate, 'unpaid']
           );
           created++;
-          // Send WA notification only if within limit, but always notify Telegram
-          const canSendWA = sentCount < waLimit;
+          // Send WA notification only if enabled & within limit, but always notify Telegram
+          const canSendWA = allowWA && sentCount < waLimit;
           await notifyInvoiceCreated(pool, c, c.package_price || 0, dueDate, { wa: canSendWA, tg: true });
           if (canSendWA) {
             sentCount++;
