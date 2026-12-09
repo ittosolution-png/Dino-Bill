@@ -43,13 +43,14 @@ const rateLimit = require('express-rate-limit');
 // Global rate limiter (applies to all routes)
 const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 500, // limit each IP to 500 requests per windowMs
+  max: 3000, // generous limit for dashboard & polling behind NAT/proxy
   message: { success: false, message: 'Terlalu banyak permintaan, coba lagi nanti' },
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { trustProxy: false },
   skip: (req) => {
-    // Skip rate limiting for static files and health checks
-    return req.path.startsWith('/public') || req.path === '/health' || req.path === '/favicon.ico';
+    // Skip rate limiting for static files, health checks, and WA status polling
+    return req.path.startsWith('/public') || req.path === '/health' || req.path === '/favicon.ico' || (req.originalUrl && req.originalUrl.startsWith('/settings/whatsapp-status'));
   }
 });
 app.use(globalLimiter);
@@ -57,28 +58,34 @@ app.use(globalLimiter);
 // Stricter rate limiter for auth endpoints
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 10, // limit each IP to 10 login attempts per windowMs
+  max: 20, // limit each IP to 20 login attempts per windowMs
   message: { success: false, message: 'Terlalu banyak percobaan login, coba lagi 15 menit' },
   standardHeaders: true,
-  legacyHeaders: false
+  legacyHeaders: false,
+  validate: { trustProxy: false }
 });
 
-// Stricter rate limiter for portal endpoints
+// Rate limiter for portal endpoints
 const portalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // limit each IP to 100 requests per windowMs
+  max: 300, // limit each IP to 300 requests per windowMs
   message: { success: false, message: 'Terlalu banyak permintaan ke portal, coba lagi nanti' },
   standardHeaders: true,
-  legacyHeaders: false
+  legacyHeaders: false,
+  validate: { trustProxy: false }
 });
 
-// Stricter rate limiter for API endpoints
+// Rate limiter for admin API/page endpoints
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 200, // limit each IP to 200 requests per windowMs
+  max: 1500, // generous limit for admin operations
   message: { success: false, message: 'Terlalu banyak permintaan API, coba lagi nanti' },
   standardHeaders: true,
-  legacyHeaders: false
+  legacyHeaders: false,
+  validate: { trustProxy: false },
+  skip: (req) => {
+    return req.originalUrl && req.originalUrl.startsWith('/settings/whatsapp-status');
+  }
 });
 
 let pool; // Global database pool

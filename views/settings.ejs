@@ -1139,7 +1139,10 @@ document.addEventListener('DOMContentLoaded', () => {
     toggleWAFields();
     syncPortalModeUI();
     syncWaTemplateUI();
-    setInterval(() => checkWAStatus(false), 2500);
+    setInterval(() => {
+        const waTab = document.getElementById('tab-wa');
+        if (waTab && waTab.style.display !== 'none') checkWAStatus(false);
+    }, 4000);
     checkWAStatus(true);
     if(document.getElementById('tripay_api_key').value) testTripay(true);
 });
