@@ -360,10 +360,21 @@ async function sendLocalWhatsApp(phone, message) {
         }
     }
     try {
-        let formatted = phone.replace(/\D/g, '');
+        let formatted = String(phone || '').replace(/\D/g, '');
+        if (!formatted) {
+            return { success: false, message: 'Nomor WhatsApp tidak valid' };
+        }
         if (formatted.startsWith('0')) formatted = '62' + formatted.slice(1);
         const chatId = formatted + '@s.whatsapp.net';
-        await sock.sendMessage(chatId, { text: message });
+        let timerId;
+        await Promise.race([
+            sock.sendMessage(chatId, { text: message }),
+            new Promise((_, reject) => {
+                timerId = setTimeout(() => reject(new Error('Timeout mengirim pesan WhatsApp (15 detik)')), 15000);
+            })
+        ]).finally(() => {
+            if (timerId) clearTimeout(timerId);
+        });
         return { success: true };
     } catch (e) {
         console.error('[WA-LOCAL] Error sending message:', e);

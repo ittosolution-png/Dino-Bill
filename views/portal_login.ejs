@@ -165,6 +165,15 @@
             }, 1000);
         }
 
+        async function parseApiJson(res) {
+            const text = await res.text();
+            try {
+                return JSON.parse(text);
+            } catch (_) {
+                throw new Error(`Respons server tidak valid (HTTP ${res.status})`);
+            }
+        }
+
         async function sendOtp(isResend = false) {
             const phoneEl = document.getElementById('otpPhone');
             const btn = document.getElementById(isResend ? 'btnResendOtp' : 'btnSendOtp');
@@ -179,13 +188,15 @@
             try {
                 const res = await fetch('/portal/send-otp', {
                     method: 'POST',
+                    credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json',
+                        'Accept': 'application/json',
                         'x-csrf-token': PORTAL_CSRF
                     },
                     body: JSON.stringify({ phone })
                 });
-                const d = await res.json();
+                const d = await parseApiJson(res);
                 if (d.success) {
                     showOtpAlert(d.message, 'success');
                     document.getElementById('otpStep1').style.display = 'none';
@@ -199,7 +210,7 @@
                     if (d.cooldown) startResendCountdown(d.cooldown);
                 }
             } catch (e) {
-                showOtpAlert('Gagal terhubung ke server', 'error');
+                showOtpAlert(e && e.message ? `Gagal terhubung ke server: ${e.message}` : 'Gagal terhubung ke server', 'error');
             } finally {
                 if (!isResend || btn.textContent === 'Mengirim OTP...') {
                     btn.disabled = false;
@@ -221,13 +232,15 @@
             try {
                 const res = await fetch('/portal/verify-otp', {
                     method: 'POST',
+                    credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json',
+                        'Accept': 'application/json',
                         'x-csrf-token': PORTAL_CSRF
                     },
                     body: JSON.stringify({ otp })
                 });
-                const d = await res.json();
+                const d = await parseApiJson(res);
                 if (d.success) {
                     window.location.href = d.redirect || '/portal';
                 } else {
@@ -236,7 +249,7 @@
                     btn.textContent = 'Verifikasi & Masuk';
                 }
             } catch (e) {
-                showOtpAlert('Gagal terhubung ke server', 'error');
+                showOtpAlert(e && e.message ? `Gagal terhubung ke server: ${e.message}` : 'Gagal terhubung ke server', 'error');
                 btn.disabled = false;
                 btn.textContent = 'Verifikasi & Masuk';
             }

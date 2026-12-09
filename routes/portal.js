@@ -144,21 +144,27 @@ async function validateCsrfToken(req, res, next) {
     // Skip for GET requests
     if (req.method === 'GET') return next();
 
-    const token = req.body._csrf || req.headers['x-csrf-token'] || req.query._csrf;
-    if (!token || token !== req.session.csrfToken) {
-        const isJsonRequest = req.xhr || (req.headers['content-type'] && req.headers['content-type'].includes('application/json')) || (req.headers.accept && req.headers.accept.includes('application/json'));
-        if (req.path === '/login' && !isJsonRequest) {
-            let settings = {};
-            try { settings = await loadPortalSettings(); } catch (e) {}
-            return res.status(403).render('portal_login', {
-                error: 'Sesi halaman kedaluwarsa, silakan coba masuk kembali.',
-                settings,
-                csrfToken: generateCsrfToken(req)
-            });
+    try {
+        const token = (req.body && req.body._csrf) || req.headers['x-csrf-token'] || req.query._csrf;
+        const sessionToken = req.session && req.session.csrfToken;
+        if (!token || !sessionToken || token !== sessionToken) {
+            const isJsonRequest = req.xhr || (req.headers['content-type'] && req.headers['content-type'].includes('application/json')) || (req.headers.accept && req.headers.accept.includes('application/json'));
+            if (req.path === '/login' && !isJsonRequest) {
+                let settings = {};
+                try { settings = await loadPortalSettings(); } catch (e) {}
+                return res.status(403).render('portal_login', {
+                    error: 'Sesi halaman kedaluwarsa, silakan coba masuk kembali.',
+                    settings,
+                    csrfToken: generateCsrfToken(req)
+                });
+            }
+            return res.status(403).json({ success: false, message: 'Sesi kedaluwarsa (Invalid CSRF token). Muat ulang halaman.' });
         }
-        return res.status(403).json({ success: false, message: 'Sesi kedaluwarsa (Invalid CSRF token). Muat ulang halaman.' });
+        next();
+    } catch (err) {
+        console.error('[Portal CSRF] Error:', err);
+        return res.status(500).json({ success: false, message: 'Gagal memvalidasi sesi halaman. Muat ulang halaman.' });
     }
-    next();
 }
 
 // Apply CSRF validation to all POST/PUT/DELETE routes
@@ -258,7 +264,7 @@ router.post('/send-otp', validateCsrfToken, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Login OTP WhatsApp sedang tidak aktif' });
         }
 
-        const { phone } = req.body;
+        const phone = req.body ? req.body.phone : '';
         if (!phone || !String(phone).trim()) {
             return res.status(400).json({ success: false, message: 'Masukkan nomor WhatsApp Anda terlebih dahulu' });
         }
@@ -293,7 +299,7 @@ router.post('/send-otp', validateCsrfToken, async (req, res) => {
 
         const waResult = await sendWhatsApp(pool, customer.phone, otpMessage);
         if (!waResult || !waResult.success) {
-            return res.status(502).json({
+            return res.json({
                 success: false,
                 message: `Gagal mengirim OTP ke WhatsApp: ${(waResult && waResult.message) || 'Gateway WhatsApp belum terhubung'}`
             });
@@ -329,7 +335,7 @@ router.post('/verify-otp', validateCsrfToken, async (req, res) => {
             return res.status(400).json({ success: false, message: 'Login OTP WhatsApp sedang tidak aktif' });
         }
 
-        const { otp } = req.body;
+        const otp = req.body ? req.body.otp : '';
         const sessionOtp = req.session.portalOtp;
 
         if (!sessionOtp) {
