@@ -395,7 +395,9 @@ class HiosoOLT {
                         let num = parseFloat(val);
                         if (isNaN(num) || num === 0 || num === 65535 || num === -65535) return "0.00";
                         if (pMap.divider === 'zte') return ((num - 15000) / 500).toFixed(2);
-                        return (num / (pMap.divider || 1)).toFixed(2);
+                        const div = pMap.divider || 1;
+                        if (Math.abs(num) > 500 && div === 1) return (num / 100).toFixed(2);
+                        return (num / div).toFixed(2);
                     };
                     if (varbinds[0] && !snmp.isVarbindError(varbinds[0])) {
                         const v = parseInt(varbinds[0].value);
@@ -496,18 +498,65 @@ function collectWcdUsernames(dev) {
     return names;
 }
 
+const RAW_ACS_RX_PATHS = [
+    'InternetGatewayDevice.WANDevice.1.X_CT-COM_EponInterfaceConfig.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_GponInterafceConfig.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_CU_WANEPONInterfaceConfig.OpticalTransceiver.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_CMCC_EponInterfaceConfig.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_ZTE-COM_WANPONInterfaceConfig.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_FH_GponInterfaceConfig.RXPower',
+    'InternetGatewayDevice.X_ALU_OntOpticalParam.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_VSOL_PON_Interface.RXPower',
+    'InternetGatewayDevice.WANDevice.1.X_VSOL_Optical.RxPower',
+    'InternetGatewayDevice.X_Tenda_PON.OpticalRxPower',
+    'InternetGatewayDevice.WANDevice.1.X_Tenda_Optical.RxPower',
+    'InternetGatewayDevice.WANDevice.1.X_C-Data_PON_Interface.RxPower'
+];
+
+function convertRawRxToDbm(rawVal) {
+    if (rawVal === null || rawVal === undefined || rawVal === '' || rawVal === 'N/A') return null;
+    const raw = Number(rawVal);
+    if (isNaN(raw) || raw === 0) return null;
+    if (raw > 0) return (10 * Math.log10(raw / 10000)).toFixed(2);
+    return raw.toFixed(2);
+}
+
+function findDevRawRx(dev) {
+    for (const p of RAW_ACS_RX_PATHS) {
+        const val = extractAcsVal(dev, p);
+        const dbm = convertRawRxToDbm(val);
+        if (dbm !== null) return { path: p, dbm };
+    }
+    return null;
+}
+
 function extractAcsRxPower(dev, customVParams = []) {
-    const candidates = [
+    const rawHit = findDevRawRx(dev);
+    const vpCandidates = [
         'VirtualParameters.OpticalRXPower',
         ...customVParams.filter(p => /rx|optical|power|redaman/i.test(p) && !/temp/i.test(p))
     ];
-    for (const path of candidates) {
+    let vpDbm = null;
+    let vpTs = 0;
+    for (const path of vpCandidates) {
         const val = extractAcsVal(dev, path);
         if (val !== null && val !== undefined && val !== '' && val !== 'N/A' && !isNaN(Number(val))) {
-            return String(Number(val));
+            vpDbm = String(Number(val));
+            const parts = path.split('.');
+            let node = dev;
+            for (const pt of parts) node = node && node[pt] ? node[pt] : null;
+            if (node && node._timestamp) vpTs = new Date(node._timestamp).getTime();
+            break;
         }
     }
-    return null;
+    if (rawHit) {
+        const parts = rawHit.path.split('.');
+        let node = dev;
+        for (const pt of parts) node = node && node[pt] ? node[pt] : null;
+        const rawTs = (node && node._timestamp) ? new Date(node._timestamp).getTime() : 0;
+        if (!vpDbm || rawTs >= vpTs) return rawHit.dbm;
+    }
+    return vpDbm;
 }
 
 async function getAcsSettings(pool) {
@@ -672,7 +721,7 @@ async function enrichCustomersWithOnuSignal(pool, customers) {
 /**
  * Fetches live RX power & status from OLT SNMP (and updates DB) or falls back to GenieACS.
  */
-async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false }) {
+async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false, force = false }) {
     if (olt_id && index) {
         try {
             const [[olt]] = await pool.query('SELECT * FROM hioso_olts WHERE id = ?', [olt_id]);
@@ -688,7 +737,7 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false 
                         [live.rx_power, live.status, olt_id, index]
                     );
                     if (live.rx_power !== '0.00' || !pppoe) {
-                        return { success: true, rx_power: live.rx_power, status: live.status, source: 'olt' };
+                        return { success: true, rx_power: live.rx_power, status: live.status, source: 'olt', live: true };
                     }
                 }
             }
@@ -722,17 +771,29 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false 
                 });
 
                 let dev = Array.isArray(findRes.data) ? findRes.data[0] : null;
-                if (dev && refresh) {
-                    const rxTs = dev?.VirtualParameters?.OpticalRXPower?._timestamp
-                        ? new Date(dev.VirtualParameters.OpticalRXPower._timestamp).getTime()
-                        : 0;
-                    if (!rxTs || (Date.now() - rxTs > 60000)) {
+                let gotLiveAcs = false;
+                if (dev && (refresh || force)) {
+                    const rawHit = findDevRawRx(dev);
+                    const targetObj = rawHit ? rawHit.path : 'VirtualParameters.OpticalRXPower';
+                    const targetTs = (() => {
+                        if (rawHit) {
+                            let node = dev;
+                            for (const pt of rawHit.path.split('.')) node = node && node[pt] ? node[pt] : null;
+                            return (node && node._timestamp) ? new Date(node._timestamp).getTime() : 0;
+                        }
+                        return dev?.VirtualParameters?.OpticalRXPower?._timestamp
+                            ? new Date(dev.VirtualParameters.OpticalRXPower._timestamp).getTime()
+                            : 0;
+                    })();
+                    const minAgeMs = force ? 5000 : 30000;
+                    if (!targetTs || (Date.now() - targetTs > minAgeMs)) {
                         try {
-                            await axios.post(
+                            const taskRes = await axios.post(
                                 `${baseUrl}/devices/${encodeURIComponent(dev._id)}/tasks`,
-                                { name: 'refreshObject', objectName: 'VirtualParameters.OpticalRXPower' },
-                                { params: { connection_request: '' }, auth, timeout: 4000 }
+                                { name: 'refreshObject', objectName: targetObj },
+                                { params: { connection_request: '' }, auth, timeout: 6000 }
                             );
+                            if (taskRes.status === 200) gotLiveAcs = true;
                             const reRes = await axios.get(`${baseUrl}/devices`, {
                                 params: { query: JSON.stringify({ _id: dev._id }) },
                                 auth,
@@ -750,7 +811,7 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false 
                     const lastInformMs = dev._lastInform ? new Date(dev._lastInform).getTime() : 0;
                     const status = (lastInformMs && (Date.now() - lastInformMs < 600000)) ? 'Up' : 'Down';
                     if (rx) {
-                        return { success: true, rx_power: rx, status, source: 'genieacs' };
+                        return { success: true, rx_power: rx, status, source: 'genieacs', live: gotLiveAcs };
                     }
                 }
             }
@@ -765,7 +826,7 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, refresh = false 
             [olt_id, index]
         );
         if (onu) {
-            return { success: true, rx_power: onu.rx_power, status: onu.status, source: 'cache' };
+            return { success: true, rx_power: onu.rx_power, status: onu.status, source: 'cache', live: false };
         }
     }
 

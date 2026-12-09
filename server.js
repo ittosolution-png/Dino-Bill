@@ -993,7 +993,7 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
 
   // API to fetch real-time ONU Signal (RX Power) from OLT SNMP and/or GenieACS
   app.get('/api/onu-info', requireAuth, apiLimiter, async (req, res) => {
-    const { olt_id, index, pppoe, refresh } = req.query;
+    const { olt_id, index, pppoe, refresh, force } = req.query;
     if ((!olt_id || !index) && !pppoe) {
       return res.json({ success: false, message: 'OLT ID/Index or PPPoE username required' });
     }
@@ -1004,7 +1004,8 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
         olt_id,
         index,
         pppoe,
-        refresh: refresh !== '0'
+        refresh: refresh !== '0',
+        force: force === '1'
       });
       res.json(result);
     } catch (e) {

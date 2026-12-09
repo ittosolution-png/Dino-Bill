@@ -393,10 +393,11 @@
                 }).addTo(customerGroup);
                 
                 let redamanHtml = '';
-                if (c.redaman !== 'N/A') {
+                const hasRedaman = c.redaman !== undefined && c.redaman !== null && c.redaman !== 'N/A' && !isNaN(parseFloat(c.redaman));
+                if (hasRedaman) {
                     const power = parseFloat(c.redaman);
                     const isBad = power < -26 || power > -8; // threshold untuk redaman jelek
-                    redamanHtml = `<i class="fas fa-signal" style="color: ${isBad ? '#EF4444' : '#10B981'}; width:14px"></i> <span style="font-size:12px" id="rx-map-${c.id}">Redaman: <b>${c.redaman} dBm</b> (${c.onu_status})</span><br>`;
+                    redamanHtml = `<i class="fas fa-signal" style="color: ${isBad ? '#EF4444' : '#10B981'}; width:14px"></i> <span style="font-size:12px" id="rx-map-${c.id}">Redaman: <b>${c.redaman} dBm</b> (${c.onu_status || '-'})</span><br>`;
                 } else {
                     redamanHtml = `<i class="fas fa-signal" style="color: var(--muted); width:14px"></i> <span style="font-size:12px; color:var(--muted)" id="rx-map-${c.id}">Redaman: N/A</span><br>`;
                 }
@@ -575,7 +576,7 @@
                 if (el) {
                     el.innerHTML = `Redaman: <i class="fas fa-circle-notch fa-spin"></i> Sync...`;
                     try {
-                        const params = new URLSearchParams({ refresh: '1' });
+                        const params = new URLSearchParams({ refresh: '1', force: '1' });
                         if (c.olt_id && c.onu_index) {
                             params.set('olt_id', c.olt_id);
                             params.set('index', c.onu_index);

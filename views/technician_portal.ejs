@@ -34,6 +34,9 @@
         /* Map Styles */
         #map-container { position: fixed; top: 75px; left: 0; right: 0; bottom: 85px; z-index: 900; display: none; }
         #map { width: 100%; height: 100%; }
+        html:not(.light-theme) .street-dark {
+            filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%) saturate(0.9);
+        }
         #my-location-btn {
             position: absolute;
             bottom: 25px;
@@ -308,10 +311,10 @@
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script>
-        const customerMarkers = <%- JSON.stringify(customerMarkers) %>;
-        const tickets = <%- JSON.stringify(tickets) %>;
-        const mapObjects = <%- JSON.stringify(mapObjects || []) %>;
-        const mapCables = <%- JSON.stringify(mapCables || []) %>;
+        const customerMarkers = <%- JSON.stringify(customerMarkers || []).replace(/</g, '\\u003c') %>;
+        const tickets = <%- JSON.stringify(tickets || []).replace(/</g, '\\u003c') %>;
+        const mapObjects = <%- JSON.stringify(mapObjects || []).replace(/</g, '\\u003c') %>;
+        const mapCables = <%- JSON.stringify(mapCables || []).replace(/</g, '\\u003c') %>;
         let map = null;
 
         function switchTab(tab) {
@@ -321,28 +324,34 @@
             document.getElementById('nav-' + tab).classList.add('active');
 
             if (tab === 'map') {
-                if (!map) initMap();
-                setTimeout(() => map.invalidateSize(), 100);
+                requestAnimationFrame(() => {
+                    if (!map) {
+                        initMap();
+                    } else {
+                        map.invalidateSize();
+                    }
+                    setTimeout(() => { if (map) map.invalidateSize(); }, 150);
+                });
             }
         }
 
         function initMap() {
             try {
-                console.log("[TECH MAP] Initializing map...");
-                console.log("[TECH MAP] mapCables:", mapCables);
-                console.log("[TECH MAP] mapObjects:", mapObjects);
-                console.log("[TECH MAP] customerMarkers:", customerMarkers);
+                if (typeof L === 'undefined') {
+                    throw new Error('Library peta (Leaflet) gagal dimuat. Periksa koneksi internet.');
+                }
 
-                const streetMap = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-                    attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-                    maxZoom: 20,
-                    maxNativeZoom: 20
+                const streetMap = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    attribution: '&copy; OpenStreetMap contributors',
+                    maxZoom: 22,
+                    maxNativeZoom: 19,
+                    className: 'street-dark'
                 });
 
                 const satelliteMap = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-                    attribution: 'Tiles &copy; Esri &mdash; Source: Esri, i-cubed, USDA, USGS, AEX, GeoEye, Getmapping, Aerogrid, IGN, IGP, UPR-EGP, and the GIS User Community',
-                    maxZoom: 20,
-                    maxNativeZoom: 20
+                    attribution: 'Tiles &copy; Esri',
+                    maxZoom: 22,
+                    maxNativeZoom: 19
                 });
 
                 map = L.map('map', { 
@@ -372,14 +381,15 @@
 
             // Render Infrastructure
             mapObjects.forEach(obj => {
-                if (!obj.lat || !obj.lng) return;
+                if (!obj || !obj.lat || !obj.lng) return;
                 const latNum = parseFloat(obj.lat);
                 const lngNum = parseFloat(obj.lng);
                 if (isNaN(latNum) || isNaN(lngNum)) return;
 
-                const icon = obj.type === 'server' ? serverIcon : odpIcon;
+                const objType = (obj.type || 'odp').toString();
+                const icon = objType === 'server' ? serverIcon : odpIcon;
                 L.marker([latNum, lngNum], { icon }).addTo(infraGroup)
-                    .bindPopup(`<b>${obj.name}</b><br>Tipe: ${obj.type.toUpperCase()}`);
+                    .bindPopup(`<b>${obj.name || '-'}</b><br>Tipe: ${objType.toUpperCase()}`);
             });
 
             mapCables.forEach(cb => {
@@ -416,29 +426,31 @@
 
             // Add Customer Markers
             customerMarkers.forEach(c => {
-                if (!c.lat || !c.lng) return;
+                if (!c || !c.lat || !c.lng) return;
                 const latNum = parseFloat(c.lat);
                 const lngNum = parseFloat(c.lng);
                 if (isNaN(latNum) || isNaN(lngNum)) return;
 
+                const custStatus = (c.status || 'unknown').toString();
                 const marker = L.circleMarker([latNum, lngNum], {
                     radius: 6,
-                    fillColor: c.status === 'active' ? '#10B981' : '#EF4444',
+                    fillColor: custStatus === 'active' ? '#10B981' : '#EF4444',
                     color: "#fff", weight: 1, opacity: 1, fillOpacity: 0.8,
                     customerData: c
                 }).addTo(markers);
 
                 let redamanHtml = '';
-                if (c.redaman !== 'N/A') {
+                const hasRedaman = c.redaman !== undefined && c.redaman !== null && c.redaman !== 'N/A' && !isNaN(parseFloat(c.redaman));
+                if (hasRedaman) {
                     const power = parseFloat(c.redaman);
                     const isBad = power < -26 || power > -8;
-                    redamanHtml = `<i class="fas fa-signal" style="color: ${isBad ? '#EF4444' : '#10B981'}; width:14px"></i> <span style="font-size:12px" id="rx-tech-${c.id}">Redaman: <b>${c.redaman} dBm</b> (${c.onu_status})</span><br>`;
+                    redamanHtml = `<i class="fas fa-signal" style="color: ${isBad ? '#EF4444' : '#10B981'}; width:14px"></i> <span style="font-size:12px" id="rx-tech-${c.id}">Redaman: <b>${c.redaman} dBm</b> (${c.onu_status || '-'})</span><br>`;
                 } else {
                     redamanHtml = `<i class="fas fa-signal" style="color: var(--muted); width:14px"></i> <span style="font-size:12px; color:var(--muted)" id="rx-tech-${c.id}">Redaman: N/A</span><br>`;
                 }
 
                 marker.bindPopup(`
-                    <span class="popup-title" style="margin-bottom:2px">${c.name}</span>
+                    <span class="popup-title" style="margin-bottom:2px">${c.name || '-'}</span>
                     <span class="popup-address" style="display:block; margin-bottom:8px">${c.address || '-'}</span>
                     
                     <div style="background: rgba(0,0,0,0.2); padding: 8px 10px; border-radius: 8px; margin-bottom: 8px; line-height: 1.6; border: 1px solid rgba(255,255,255,0.05);">
@@ -449,8 +461,8 @@
                         <i class="fas fa-phone" style="color:var(--muted); width:14px"></i> <span style="font-size:12px">WA: ${c.phone ? '<a href="https://wa.me/'+c.phone.replace(/\D/g, '')+'" target="_blank" style="color:#3B82F6; text-decoration:none;">'+c.phone+'</a>' : '-'}</span>
                     </div>
 
-                    <div style="margin-top:5px; font-size:10px; font-weight:700; color:${c.status === 'active' ? '#10B981' : '#EF4444'}">
-                        ${c.status.toUpperCase()}
+                    <div style="margin-top:5px; font-size:10px; font-weight:700; color:${custStatus === 'active' ? '#10B981' : '#EF4444'}">
+                        ${custStatus.toUpperCase()}
                     </div>
                 `, { minWidth: 200 });
 
@@ -461,16 +473,16 @@
                     if (!isNaN(odpLatNum) && !isNaN(odpLngNum)) {
                         const dist = map.distance([odpLatNum, odpLngNum], [latNum, lngNum]);
                         const poly = L.polyline([[odpLatNum, odpLngNum], [latNum, lngNum]], {
-                            color: c.status === 'active' ? '#10B981' : '#EF4444',
+                            color: custStatus === 'active' ? '#10B981' : '#EF4444',
                             weight: 2,
                             dashArray: '5, 10',
                             opacity: 0.5,
-                            className: c.status === 'active' ? 'flow-line' : '' // Only animate if active
+                            className: custStatus === 'active' ? 'flow-line' : '' // Only animate if active
                         }).addTo(infraGroup);
 
                         poly.bindPopup(`
                             <span class="popup-title">Estimasi Drop Core</span>
-                            <span class="popup-address">Dari: ${c.odp_name || 'ODP'}<br>Ke: ${c.name}</span><br>
+                            <span class="popup-address">Dari: ${c.odp_name || 'ODP'}<br>Ke: ${c.name || '-'}</span><br>
                             <span style="color:#8B5CF6; font-weight:600; font-size:12px">Jarak: ${dist.toFixed(1)} meter</span>
                         `);
                     }
@@ -479,7 +491,7 @@
 
             // Highlight Ticket Markers with Pulsing effect (simple circle)
             tickets.forEach(t => {
-                if (t.lat && t.lng) {
+                if (t && t.lat && t.lng) {
                     const latNum = parseFloat(t.lat);
                     const lngNum = parseFloat(t.lng);
                     if (isNaN(latNum) || isNaN(lngNum)) return;
@@ -491,8 +503,8 @@
                     }).addTo(markers);
 
                     marker.bindPopup(`
-                        <span class="popup-title" style="color:#EF4444">⚠️ TUGAS: ${t.title}</span>
-                        <span class="popup-address">${t.customer_name}</span>
+                        <span class="popup-title" style="color:#EF4444">⚠️ TUGAS: ${t.title || 'Tiket'}</span>
+                        <span class="popup-address">${t.customer_name || '-'}</span>
                     `);
                 }
             });
@@ -507,7 +519,7 @@
                         if (el) {
                             el.innerHTML = `Redaman: <i class="fas fa-circle-notch fa-spin"></i> Sync...`;
                             try {
-                                const params = new URLSearchParams({ refresh: '1' });
+                                const params = new URLSearchParams({ refresh: '1', force: '1' });
                                 if (c.olt_id && c.onu_index) {
                                     params.set('olt_id', c.olt_id);
                                     params.set('index', c.onu_index);
@@ -526,10 +538,12 @@
                                     const sigIcon = el.parentElement.querySelector('.fas.fa-signal');
                                     if (sigIcon) sigIcon.style.color = isBad ? '#EF4444' : '#10B981';
                                 } else {
-                                    el.innerHTML = `Redaman: <b>${c.redaman}${c.redaman !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Belum ada data]</span>`;
+                                    const cur = c.redaman || 'N/A';
+                                    el.innerHTML = `Redaman: <b>${cur}${cur !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Belum ada data]</span>`;
                                 }
                             } catch(err) {
-                                el.innerHTML = `Redaman: <b>${c.redaman}${c.redaman !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Timeout]</span>`;
+                                const cur = c.redaman || 'N/A';
+                                el.innerHTML = `Redaman: <b>${cur}${cur !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Timeout]</span>`;
                             }
                         }
                     }
@@ -537,8 +551,13 @@
             });
 
             markers.addTo(map);
-            if (markers.getLayers().length > 0) {
-                map.fitBounds(markers.getBounds().pad(0.1));
+            try {
+                map.invalidateSize();
+                if (markers.getLayers().length > 0) {
+                    map.fitBounds(markers.getBounds().pad(0.1));
+                }
+            } catch (fitErr) {
+                console.warn('[TECH MAP] fitBounds warning:', fitErr.message);
             }
 
             // User Location Marker Logic
@@ -634,7 +653,7 @@
             const statusEl = document.getElementById('status-val-' + id);
             el.textContent = '⏳ ...';
             try {
-                const params = new URLSearchParams({ refresh: '1' });
+                const params = new URLSearchParams({ refresh: '1', force: '1' });
                 if (oltId && index) {
                     params.set('olt_id', oltId);
                     params.set('index', index);
