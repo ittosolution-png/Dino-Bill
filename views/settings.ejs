@@ -740,12 +740,14 @@ function showTab(name){
     document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
     document.getElementById('tab-'+name).style.display='block';
     event.target.classList.add('active');
+    if (name === 'wa') checkWAStatus(true);
 }
 async function save(keys){
     const body={};
     keys.forEach(k=>{const el=document.getElementById(k);if(el)body[k]=el.value;});
     const res=await fetch('/settings/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const d=await res.json();showToast(d.message,d.success?'success':'error');
+    if (d.success && body.wa_provider === 'local') setTimeout(() => checkWAStatus(true), 600);
 }
 async function testWA(){
     const phone=prompt('Masukkan nomor HP tujuan test (format 628xxx):');
@@ -1046,10 +1048,12 @@ document.addEventListener('DOMContentLoaded', () => {
     
     toggleWAFields();
     syncPortalModeUI();
-    setInterval(checkWAStatus, 5000);
-    checkWAStatus();
+    setInterval(() => checkWAStatus(false), 2500);
+    checkWAStatus(true);
     if(document.getElementById('tripay_api_key').value) testTripay(true);
 });
+
+let _waAutoTriggered = false;
 
 function toggleWAFields() {
     const provider = document.getElementById('wa_provider').value;
@@ -1061,6 +1065,8 @@ function toggleWAFields() {
     if (provider === 'local') {
         apiFields.style.display = 'none';
         localSection.style.display = 'block';
+        _waAutoTriggered = false;
+        checkWAStatus(true);
     } else {
         apiFields.style.display = 'block';
         localSection.style.display = 'none';
@@ -1100,12 +1106,14 @@ async function logoutWA() {
     }
 }
 
-async function checkWAStatus() {
+async function checkWAStatus(allowAutoStart = false) {
     const provider = document.getElementById('wa_provider').value;
     if (provider !== 'local') return;
 
     try {
-        const res = await fetch('/settings/whatsapp-status?_=' + Date.now());
+        const autoParam = (allowAutoStart && !_waAutoTriggered) ? '&auto=1' : '';
+        if (autoParam) _waAutoTriggered = true;
+        const res = await fetch('/settings/whatsapp-status?_=' + Date.now() + autoParam);
         const d = await res.json();
         
         const badge = document.getElementById('wa_status_badge');
@@ -1117,7 +1125,10 @@ async function checkWAStatus() {
             badge.textContent = 'CONNECTED';
             badge.style.background = 'rgba(16,185,129,.15)';
             badge.style.color = '#10B981';
-            qrContainer.innerHTML = '<span style="color:#10B981; font-weight:600; font-size:14px">✅ Connected</span>';
+            if (qrContainer.dataset.stateKey !== 'READY') {
+                qrContainer.dataset.stateKey = 'READY';
+                qrContainer.innerHTML = '<span style="color:#10B981; font-weight:600; font-size:14px">✅ Connected</span>';
+            }
             if (userInfo) {
                 userInfo.style.display = 'block';
                 userInfo.textContent = d.user && d.user.id ? `📱 +${d.user.id} (${d.user.name || 'Admin'})` : '📱 WhatsApp Connected';
@@ -1129,7 +1140,10 @@ async function checkWAStatus() {
             badge.textContent = 'RECONNECTING...';
             badge.style.background = 'rgba(245,158,11,.15)';
             badge.style.color = '#F59E0B';
-            qrContainer.innerHTML = '<span style="color:#F59E0B; font-size:12px; text-align:center">🔄 Menyambungkan ulang...</span>';
+            if (qrContainer.dataset.stateKey !== 'RECONNECTING') {
+                qrContainer.dataset.stateKey = 'RECONNECTING';
+                qrContainer.innerHTML = '<span style="color:#F59E0B; font-size:12px; text-align:center">🔄 Menyambungkan ulang...</span>';
+            }
             if (instruction) {
                 instruction.innerHTML = 'Sedang menyambungkan kembali menggunakan sesi yang tersimpan...';
             }
@@ -1137,7 +1151,10 @@ async function checkWAStatus() {
             badge.textContent = 'SILAKAN SCAN QR';
             badge.style.background = 'rgba(245,158,11,.15)';
             badge.style.color = '#F59E0B';
-            qrContainer.innerHTML = `<img src="${d.qr}" style="width:100%; height:100%; object-fit:contain">`;
+            if (qrContainer.dataset.stateKey !== d.qr) {
+                qrContainer.dataset.stateKey = d.qr;
+                qrContainer.innerHTML = `<img src="${d.qr}" style="width:100%; height:100%; object-fit:contain">`;
+            }
             if (userInfo) userInfo.style.display = 'none';
             if (instruction) {
                 instruction.innerHTML = '<%= t.scan_qr_instruction %><br><%= t.powered_by %> <b>@whiskeysockets/baileys</b>.';
@@ -1146,20 +1163,34 @@ async function checkWAStatus() {
             badge.textContent = 'INITIALIZING';
             badge.style.background = 'rgba(245,158,11,.15)';
             badge.style.color = '#F59E0B';
-            qrContainer.innerHTML = '<span style="color:black; font-size:12px; text-align:center">⏳ Booting...</span>';
+            if (qrContainer.dataset.stateKey !== 'INITIALIZING') {
+                qrContainer.dataset.stateKey = 'INITIALIZING';
+                qrContainer.innerHTML = '<span style="color:black; font-size:12px; text-align:center">⏳ Menghubungkan & membuat QR...</span>';
+            }
         } else {
             badge.textContent = d.hasSession ? 'TERPUTUS (Ada Sesi)' : 'DISCONNECTED';
             badge.style.background = 'rgba(239,68,68,.15)';
             badge.style.color = '#EF4444';
             if (d.hasSession) {
-                qrContainer.innerHTML = '<span style="color:#EF4444; font-size:12px; text-align:center">⚠️ Terputus<br><small style="color:var(--muted)">Sesi Tersimpan</small></span>';
+                if (qrContainer.dataset.stateKey !== 'DISCONNECTED_SESSION') {
+                    qrContainer.dataset.stateKey = 'DISCONNECTED_SESSION';
+                    qrContainer.innerHTML = '<span style="color:#EF4444; font-size:12px; text-align:center">⚠️ Terputus<br><small style="color:var(--muted)">Sesi Tersimpan</small></span>';
+                }
                 if (instruction) {
                     instruction.innerHTML = 'Koneksi terputus. Klik <b>"Hubungkan Ulang"</b> untuk mencoba tersambung kembali tanpa scan QR.';
                 }
             } else {
-                qrContainer.innerHTML = '<span style="color:black; font-size:12px; text-align:center">Memuat QR...</span>';
+                const errText = d.lastError || 'Belum terhubung. Klik "Hubungkan Ulang" untuk membuat QR baru.';
+                const errKey = 'DISCONNECTED_' + errText;
+                if (qrContainer.dataset.stateKey !== errKey) {
+                    qrContainer.dataset.stateKey = errKey;
+                    const errSpan = document.createElement('span');
+                    errSpan.style.cssText = 'color:#EF4444; font-size:11px; text-align:center; padding:6px; word-break:break-word';
+                    errSpan.textContent = '⚠️ ' + errText;
+                    qrContainer.replaceChildren(errSpan);
+                }
                 if (instruction) {
-                    instruction.innerHTML = '<%= t.scan_qr_instruction %><br><%= t.powered_by %> <b>@whiskeysockets/baileys</b>.';
+                    instruction.innerHTML = 'Klik <b>"Hubungkan Ulang"</b> untuk menghasilkan QR baru.';
                 }
             }
         }

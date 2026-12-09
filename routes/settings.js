@@ -75,8 +75,13 @@ router.get('/whatsapp-status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
-    const { getStatus } = require('../helpers/whatsapp');
-    res.json(getStatus());
+    const { getStatus, initWhatsApp } = require('../helpers/whatsapp');
+    const st = getStatus();
+    if (req.query.auto === '1' && st.status === 'DISCONNECTED' && !st.qr) {
+        initWhatsApp(pool).catch(e => console.error('[WA-AUTO-INIT] Error:', e.message));
+        return res.json({ ...st, status: st.hasSession ? 'RECONNECTING' : 'INITIALIZING' });
+    }
+    res.json(st);
 });
 
 router.post('/whatsapp-restart', async (req, res) => {

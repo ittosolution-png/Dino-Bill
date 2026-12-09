@@ -565,28 +565,39 @@
 
     renderMarkers();
 
-    // Sync Redaman Real-time
+    // Sync Redaman Real-time (OLT SNMP + GenieACS fallback)
     map.on('popupopen', async function(e) {
         const layer = e.popup._source;
         if (layer && layer.options && layer.options.customerData) {
             const c = layer.options.customerData;
-            if (c.olt_id && c.onu_index) {
+            if ((c.olt_id && c.onu_index) || c.pppoe_username) {
                 const el = document.getElementById('rx-map-' + c.id);
                 if (el) {
                     el.innerHTML = `Redaman: <i class="fas fa-circle-notch fa-spin"></i> Sync...`;
                     try {
-                        const res = await fetch(`/api/onu-info?olt_id=${c.olt_id}&index=${encodeURIComponent(c.onu_index)}`);
+                        const params = new URLSearchParams({ refresh: '1' });
+                        if (c.olt_id && c.onu_index) {
+                            params.set('olt_id', c.olt_id);
+                            params.set('index', c.onu_index);
+                        }
+                        if (c.pppoe_username) params.set('pppoe', c.pppoe_username);
+
+                        const res = await fetch(`/api/onu-info?${params.toString()}`);
                         const d = await res.json();
                         if (d.success) {
+                            c.redaman = d.rx_power;
+                            c.onu_status = d.status;
                             const power = parseFloat(d.rx_power);
-                            const isBad = power < -26 || power > -8;
+                            const isBad = isNaN(power) || power < -26 || power > -8;
+                            el.style.color = '';
                             el.innerHTML = `Redaman: <b>${d.rx_power} dBm</b> (${d.status})`;
-                            el.parentElement.querySelector('.fas.fa-signal').style.color = isBad ? '#EF4444' : '#10B981';
+                            const sigIcon = el.parentElement.querySelector('.fas.fa-signal');
+                            if (sigIcon) sigIcon.style.color = isBad ? '#EF4444' : '#10B981';
                         } else {
-                            el.innerHTML = `Redaman: <b>${c.redaman} dBm</b> <span style="color:#EF4444;font-size:10px">[Gagal]</span>`;
+                            el.innerHTML = `Redaman: <b>${c.redaman}${c.redaman !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Belum ada data]</span>`;
                         }
                     } catch(err) {
-                        el.innerHTML = `Redaman: <b>${c.redaman} dBm</b> <span style="color:#EF4444;font-size:10px">[Timeout]</span>`;
+                        el.innerHTML = `Redaman: <b>${c.redaman}${c.redaman !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Timeout]</span>`;
                     }
                 }
             }

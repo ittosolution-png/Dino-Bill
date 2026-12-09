@@ -149,7 +149,7 @@
                             <div>
                                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
                                     <span style="font-size:11px; color:var(--muted);">RX Power</span>
-                                    <button class="btn-refresh-onu" onclick="refreshOnu('<%= c.id %>', '<%= c.olt_id %>', '<%= c.onu_index %>')" style="background:none; border:none; padding:0; color:var(--primary); cursor:pointer;">
+                                    <button class="btn-refresh-onu" onclick="refreshOnu('<%= c.id %>', '<%= c.olt_id || '' %>', '<%= c.onu_index || '' %>', '<%= (c.pppoe_username || '').replace(/'/g, '') %>')" style="background:none; border:none; padding:0; color:var(--primary); cursor:pointer;">
                                         <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
                                     </button>
                                 </div>
@@ -159,7 +159,7 @@
                             </div>
                             <div>
                                 <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">Status ONU</div>
-                                <div style="font-size:13px; font-weight:600;">
+                                <div id="status-val-<%= c.id %>" style="font-size:13px; font-weight:600;">
                                     <%= c.onu_status || 'Unknown' %>
                                 </div>
                             </div>
@@ -497,28 +497,39 @@
                 }
             });
 
-            // Sync Redaman Real-time
+            // Sync Redaman Real-time (OLT SNMP + GenieACS fallback)
             map.on('popupopen', async function(e) {
                 const layer = e.popup._source;
                 if (layer && layer.options && layer.options.customerData) {
                     const c = layer.options.customerData;
-                    if (c.olt_id && c.onu_index) {
+                    if ((c.olt_id && c.onu_index) || c.pppoe_username) {
                         const el = document.getElementById('rx-tech-' + c.id);
                         if (el) {
                             el.innerHTML = `Redaman: <i class="fas fa-circle-notch fa-spin"></i> Sync...`;
                             try {
-                                const res = await fetch(`/api/onu-info?olt_id=${c.olt_id}&index=${encodeURIComponent(c.onu_index)}`);
+                                const params = new URLSearchParams({ refresh: '1' });
+                                if (c.olt_id && c.onu_index) {
+                                    params.set('olt_id', c.olt_id);
+                                    params.set('index', c.onu_index);
+                                }
+                                if (c.pppoe_username) params.set('pppoe', c.pppoe_username);
+
+                                const res = await fetch(`/api/onu-info?${params.toString()}`);
                                 const d = await res.json();
                                 if (d.success) {
+                                    c.redaman = d.rx_power;
+                                    c.onu_status = d.status;
                                     const power = parseFloat(d.rx_power);
-                                    const isBad = power < -26 || power > -8;
+                                    const isBad = isNaN(power) || power < -26 || power > -8;
+                                    el.style.color = '';
                                     el.innerHTML = `Redaman: <b>${d.rx_power} dBm</b> (${d.status})`;
-                                    el.parentElement.querySelector('.fas.fa-signal').style.color = isBad ? '#EF4444' : '#10B981';
+                                    const sigIcon = el.parentElement.querySelector('.fas.fa-signal');
+                                    if (sigIcon) sigIcon.style.color = isBad ? '#EF4444' : '#10B981';
                                 } else {
-                                    el.innerHTML = `Redaman: <b>${c.redaman} dBm</b> <span style="color:#EF4444;font-size:10px">[Gagal]</span>`;
+                                    el.innerHTML = `Redaman: <b>${c.redaman}${c.redaman !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Belum ada data]</span>`;
                                 }
                             } catch(err) {
-                                el.innerHTML = `Redaman: <b>${c.redaman} dBm</b> <span style="color:#EF4444;font-size:10px">[Timeout]</span>`;
+                                el.innerHTML = `Redaman: <b>${c.redaman}${c.redaman !== 'N/A' ? ' dBm' : ''}</b> <span style="color:#EF4444;font-size:10px">[Timeout]</span>`;
                             }
                         }
                     }
@@ -618,16 +629,24 @@
             } catch (e) { showToast('Error: ' + e.message, 'error'); }
         }
 
-        async function refreshOnu(id, oltId, index) {
+        async function refreshOnu(id, oltId, index, pppoe) {
             const el = document.getElementById('rx-val-' + id);
+            const statusEl = document.getElementById('status-val-' + id);
             el.textContent = '⏳ ...';
             try {
-                const res = await fetch(`/api/onu-info?olt_id=${oltId}&index=${encodeURIComponent(index)}`);
+                const params = new URLSearchParams({ refresh: '1' });
+                if (oltId && index) {
+                    params.set('olt_id', oltId);
+                    params.set('index', index);
+                }
+                if (pppoe) params.set('pppoe', pppoe);
+                const res = await fetch(`/api/onu-info?${params.toString()}`);
                 const d = await res.json();
                 if (d.success) {
                     el.textContent = d.rx_power + ' dBm';
                     const rx = parseFloat(d.rx_power);
-                    el.style.color = rx < -27 ? '#EF4444' : '#10B981';
+                    el.style.color = (isNaN(rx) || rx < -27 || rx > -8) ? '#EF4444' : '#10B981';
+                    if (statusEl && d.status) statusEl.textContent = d.status;
                 } else { 
                     el.textContent = 'Gagal';
                     showToast(d.message, 'error'); 

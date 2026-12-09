@@ -15,6 +15,7 @@ const {
     Browsers,
     delay
 } = require('@whiskeysockets/baileys');
+const axios = require('axios');
 const pino = require('pino');
 const qrcode = require('qrcode');
 const fs = require('fs');
@@ -30,6 +31,7 @@ let reconnectAttempts = 0;
 const MAX_RECONNECT_DELAY = 30000;
 let cachedVersion = null;
 let lastUser = null;
+let lastError = null;
 let isInitializing = false;
 let initMutex = Promise.resolve(); // Mutex to prevent concurrent initWhatsApp calls
 
@@ -49,24 +51,45 @@ function hasSession() {
 }
 
 /**
- * Fetch latest Baileys version with cached fallback and generous timeout
+ * Fetch latest WhatsApp Web version directly from web.whatsapp.com/sw.js (preferred),
+ * falling back to Baileys GitHub manifest and tested static version.
  */
 async function getBaileysVersion() {
     if (cachedVersion) return cachedVersion;
-    let version = [2, 3000, 1043857760]; // Tested stable modern version
+    const fallbackVersion = [2, 3000, 1043857760];
+
+    try {
+        const swRes = await axios.get('https://web.whatsapp.com/sw.js', {
+            responseType: 'text',
+            timeout: 5000,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+            }
+        });
+        const match = String(swRes.data || '').match(/\\?"client_revision\\?":\s*(\d+)/);
+        if (match && match[1]) {
+            cachedVersion = [2, 3000, Number(match[1])];
+            console.log('[WA-LOCAL] Using live WA Web version:', cachedVersion);
+            return cachedVersion;
+        }
+    } catch (e) {
+        console.log('[WA-LOCAL] Live WA Web version fetch failed, trying Baileys manifest:', e.message);
+    }
+
     try {
         const vRes = await Promise.race([
             fetchLatestBaileysVersion(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000))
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
         ]);
         if (vRes && vRes.version) {
-            version = vRes.version;
-            cachedVersion = version;
+            cachedVersion = vRes.version;
+            return cachedVersion;
         }
     } catch (e) {
-        console.log('[WA-LOCAL] Could not fetch latest version remotely, using fallback version:', version);
+        console.log('[WA-LOCAL] Could not fetch Baileys version, using fallback:', fallbackVersion);
     }
-    return version;
+
+    return fallbackVersion;
 }
 
 /**
@@ -120,6 +143,7 @@ async function initWhatsApp(pool) {
             await cleanSocket();
 
             console.log('[WA-LOCAL] Initializing local WhatsApp client (Baileys)...');
+            lastError = null;
             connectionStatus = hasSession() ? 'RECONNECTING' : 'INITIALIZING';
 
             if (!fs.existsSync(AUTH_DIR)) {
@@ -135,11 +159,12 @@ async function initWhatsApp(pool) {
                 printQRInTerminal: false,
                 logger: pino({ level: 'silent' }),
                 browser: Browsers.ubuntu('Chrome'),
-                connectTimeoutMs: 60000,
+                connectTimeoutMs: 30000,
+                qrTimeout: 60000,
                 defaultQueryTimeoutMs: 60000,
                 keepAliveIntervalMs: 25000,
                 syncFullHistory: false,
-                shouldSyncHistoryDevices: () => false,
+                shouldSyncHistoryMessage: () => false,
                 maxMsgRetryCount: 3,
                 markOnlineOnConnect: true,
                 getMessage: async () => ({ conversation: '' })
@@ -161,8 +186,11 @@ async function initWhatsApp(pool) {
                     try {
                         qrData = await qrcode.toDataURL(qr);
                         connectionStatus = 'WAITING_QR';
+                        lastError = null;
+                        reconnectAttempts = 0;
                         console.log('[WA-LOCAL] QR DataURL ready.');
                     } catch (err) {
+                        lastError = 'QR render error: ' + err.message;
                         console.error('[WA-LOCAL] QR DataURL Error:', err.message);
                     }
                 }
@@ -202,6 +230,8 @@ async function initWhatsApp(pool) {
                     // 3. Status 515: pairing restart required (occurs right after QR scan)
                     if (isRestartRequired) {
                         console.log('[WA-LOCAL] QR scanned! Restarting connection to finalize session...');
+                        qrData = null;
+                        lastError = null;
                         reconnectAttempts = 0;
                         scheduleReconnect(pool, 1000);
                         return;
@@ -212,14 +242,28 @@ async function initWhatsApp(pool) {
                     // IMPORTANT: Only delete auth dir on explicit logout (401/loggedOut), NOT on network errors
                     if (hasSession()) {
                         reconnectAttempts++;
+                        lastError = `Terputus (${statusCode || errMessage})`;
                         const delayMs = Math.min(3000 * Math.pow(1.5, Math.min(reconnectAttempts - 1, 6)), MAX_RECONNECT_DELAY);
                         console.log(`[WA-LOCAL] Session disconnected. Auto-reconnecting in ${Math.round(delayMs / 1000)}s (attempt ${reconnectAttempts})...`);
                         scheduleReconnect(pool, delayMs);
                         return;
                     }
 
-                    // 5. Idle / unauthenticated (QR code timed out and user hasn't scanned yet)
+                    // 5. No saved session: if failed before generating QR (e.g. 405 outdated version / handshake failure),
+                    // refresh version and retry up to 3 times; otherwise stop gracefully and surface error/timeout.
+                    if (!qrData && reconnectAttempts < 3) {
+                        reconnectAttempts++;
+                        if (statusCode === 405 || /outdated|connection failure/i.test(String(errMessage))) {
+                            cachedVersion = null;
+                        }
+                        lastError = `Gagal membuat QR (${statusCode || errMessage}), mencoba ulang...`;
+                        console.log(`[WA-LOCAL] Handshake failed before QR (status=${statusCode}). Retrying (${reconnectAttempts}/3)...`);
+                        scheduleReconnect(pool, 2000);
+                        return;
+                    }
+
                     console.log('[WA-LOCAL] Client disconnected/idle (no active session). Stopping to save CPU.');
+                    lastError = qrData ? 'QR kedaluwarsa (belum di-scan). Klik Hubungkan Ulang untuk membuat QR baru.' : `Gagal terhubung ke WhatsApp Web (${statusCode || errMessage})`;
                     connectionStatus = 'DISCONNECTED';
                     qrData = null;
 
@@ -231,6 +275,7 @@ async function initWhatsApp(pool) {
                     console.log('[WA-LOCAL] CLIENT IS READY AND CONNECTED! ✅');
                     connectionStatus = 'READY';
                     qrData = null;
+                    lastError = null;
                     reconnectAttempts = 0;
                     if (sock?.user) {
                         const rawId = sock.user.id ? sock.user.id.split(':')[0] : '';
@@ -244,14 +289,15 @@ async function initWhatsApp(pool) {
             });
         } catch (err) {
             console.error('[WA-LOCAL] Init Exception:', err.message);
+            lastError = 'Init error: ' + err.message;
             connectionStatus = 'DISCONNECTED';
         } finally {
             isInitializing = false;
         }
     });
 
-    // Update mutex to wait for this initialization to complete
-    initMutex = currentInit;
+    // Update mutex to wait for this initialization to complete without propagating rejections
+    initMutex = currentInit.catch(() => {});
     return currentInit;
 }
 
@@ -261,6 +307,8 @@ async function initWhatsApp(pool) {
 async function restartWhatsApp(pool) {
     console.log('[WA-LOCAL] Manual reconnect triggered. Preserving credentials & re-establishing connection...');
     reconnectAttempts = 0;
+    cachedVersion = null;
+    lastError = null;
     qrData = null;
     return await initWhatsApp(pool);
 }
@@ -277,6 +325,8 @@ async function logoutWhatsApp(pool) {
     connectionStatus = 'DISCONNECTED';
     qrData = null;
     lastUser = null;
+    lastError = null;
+    cachedVersion = null;
     reconnectAttempts = 0;
 
     await cleanSocket();
@@ -329,7 +379,8 @@ function getStatus() {
         status: connectionStatus, 
         qr: qrData,
         hasSession: hasSession(),
-        user: lastUser
+        user: lastUser,
+        lastError
     };
 }
 

@@ -769,37 +769,8 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
   cron.schedule('0 */2 * * *', async () => {
     console.log('[CRON] Auto-Sync OLT started...');
     try {
-      const [olts] = await pool.query('SELECT * FROM hioso_olts WHERE status = "active"');
-      if (olts.length === 0) return;
-
-      const HiosoOLT = require('./helpers/olt');
-
-      for (const olt of olts) {
-        try {
-          const helper = new HiosoOLT(olt.host, olt.community, olt.port);
-          const brand = (olt.brand || 'HIOSO').toUpperCase().trim();
-          let onus, detectedProfile;
-
-          if (brand === 'CDATA' || brand === 'C-DATA') {
-            ({ onus, detectedProfile } = await helper.getCdataOnuList());
-          } else {
-            const profile = brand === 'HIOSO' ? (olt.last_profile || 'HIOSO_C') : olt.brand;
-            ({ onus, detectedProfile } = await helper.getOnuList(profile));
-          }
-
-          if (detectedProfile && detectedProfile !== olt.last_profile && brand !== 'CDATA' && brand !== 'C-DATA') {
-            await pool.query('UPDATE hioso_olts SET last_profile = ? WHERE id = ?', [detectedProfile, olt.id]);
-          }
-
-          await pool.query('DELETE FROM hioso_onus WHERE olt_id = ?', [olt.id]);
-          if (onus.length > 0) {
-            const values = onus.map(o => [olt.id, o.index, o.name, o.sn || 'Unknown', o.mac || '', o.tx_power, o.rx_power, o.status]);
-            await pool.query(`INSERT INTO hioso_onus (olt_id, onu_index, name, sn, mac, tx_power, rx_power, status) VALUES ?`, [values]);
-          }
-        } catch (err) {
-          console.error(`[CRON OLT SYNC] Error for ${olt.name}:`, err.message);
-        }
-      }
+      const { syncActiveOlts } = require('./helpers/olt');
+      await syncActiveOlts(pool);
     } catch (e) {
       console.error('[CRON OLT SYNC] Fatal Error:', e.message);
     }
@@ -934,22 +905,13 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
             WHERE c.lat IS NOT NULL AND c.lng IS NOT NULL
         `);
 
-      // Map ONU Data (Redaman)
+      // Map ONU Data (Redaman from OLT + GenieACS, trigger background OLT refresh if stale)
       try {
-        const [onus] = await pool.query('SELECT name, rx_power, status, olt_id, onu_index FROM hioso_onus');
-        const onuMap = {};
-        onus.forEach(o => {
-          if (o.name) onuMap[o.name.toLowerCase()] = o;
-        });
-
-        customerMarkers.forEach(c => {
-          const onu = (c.pppoe_username && onuMap[c.pppoe_username.toLowerCase()]) ||
-            (c.name && onuMap[c.name.toLowerCase()]);
-          c.redaman = onu ? onu.rx_power : 'N/A';
-          c.onu_status = onu ? onu.status : 'N/A';
-          c.olt_id = onu ? onu.olt_id : null;
-          c.onu_index = onu ? onu.onu_index : null;
-        });
+        const { enrichCustomersWithOnuSignal } = require('./helpers/olt');
+        await Promise.all([
+          enrichCustomersWithOnuSignal(pool, customerMarkers),
+          searchResults.length > 0 ? enrichCustomersWithOnuSignal(pool, searchResults) : Promise.resolve()
+        ]);
       } catch (e) {
         console.error("Failed to load ONU data for technician map:", e.message);
       }
@@ -981,22 +943,29 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     if (!pppoe) return res.json({ success: false, message: 'PPPoE user required' });
 
     try {
-      const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN ('acs_url', 'acs_user', 'acs_pass')");
+      const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN ('acs_url', 'acs_user', 'acs_pass', 'acs_path_pppoe')");
       const s = {}; settingsRows.forEach(r => s[r.setting_key] = r.setting_value);
 
       if (!s.acs_url) return res.json({ success: false, message: 'ACS not configured' });
 
       const axios = require('axios');
       const auth = s.acs_user ? { username: s.acs_user, password: s.acs_pass } : undefined;
+      const baseUrl = s.acs_url.replace(/\/+$/, '');
 
-      // Find device by PPPoE username
-      const query = {
-        "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.Username": pppoe
-      };
-      const projection = "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID,InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase";
+      // Find device by PPPoE username across standard & virtual paths
+      const orConds = [
+        { "VirtualParameters.PPPUsername": pppoe },
+        { "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1.Username": pppoe },
+        { "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.2.Username": pppoe },
+        { "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.2.WANPPPConnection.1.Username": pppoe },
+        { "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.Username": pppoe }
+      ];
+      if (s.acs_path_pppoe) orConds.unshift({ [s.acs_path_pppoe]: pppoe });
 
-      const response = await axios.get(`${s.acs_url}/devices`, {
-        params: { query: JSON.stringify(query), projection },
+      const projection = "VirtualParameters.SSID1-Name,VirtualParameters.SSID1-Password,InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID,InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase,InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase";
+
+      const response = await axios.get(`${baseUrl}/devices`, {
+        params: { query: JSON.stringify({ $or: orConds }), projection },
         auth,
         timeout: 15000
       });
@@ -1009,10 +978,10 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
           for (const pt of parts) {
             v = (v && v[pt]) ? v[pt] : undefined;
           }
-          return (v && v._value) ? v._value : v;
+          return (v && typeof v === 'object' && '_value' in v) ? v._value : v;
         };
-        const ssid = getVal('InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID');
-        const pass = getVal('InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase');
+        const ssid = getVal('VirtualParameters.SSID1-Name') || getVal('InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID');
+        const pass = getVal('VirtualParameters.SSID1-Password') || getVal('InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase') || getVal('InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase');
         res.json({ success: true, ssid: ssid || 'Unknown', password: pass || 'Unknown' });
       } else {
         res.json({ success: false, message: 'Device not found in ACS' });
@@ -1022,16 +991,22 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     }
   });
 
-  // API to fetch real-time ONU Signal (RX Power) from OLT
+  // API to fetch real-time ONU Signal (RX Power) from OLT SNMP and/or GenieACS
   app.get('/api/onu-info', requireAuth, apiLimiter, async (req, res) => {
-    const { olt_id, index } = req.query;
-    if (!olt_id || !index) return res.json({ success: false, message: 'OLT ID and Index required' });
+    const { olt_id, index, pppoe, refresh } = req.query;
+    if ((!olt_id || !index) && !pppoe) {
+      return res.json({ success: false, message: 'OLT ID/Index or PPPoE username required' });
+    }
 
     try {
-      const [[onu]] = await pool.query('SELECT rx_power, status FROM hioso_onus WHERE olt_id = ? AND onu_index = ?', [olt_id, index]);
-      if (!onu) return res.json({ success: false, message: 'ONU tidak ditemukan di database' });
-
-      res.json({ success: true, rx_power: onu.rx_power, status: onu.status });
+      const { getRealtimeOnuInfo } = require('./helpers/olt');
+      const result = await getRealtimeOnuInfo(pool, {
+        olt_id,
+        index,
+        pppoe,
+        refresh: refresh !== '0'
+      });
+      res.json(result);
     } catch (e) {
       res.json({ success: false, message: e.message });
     }
@@ -1150,22 +1125,10 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     const [objects] = await pool.query('SELECT * FROM map_objects');
     const [cables] = await pool.query('SELECT * FROM map_cables');
 
-    // Map ONU Data (Redaman)
+    // Map ONU Data (Redaman from OLT + GenieACS, trigger background OLT refresh if stale)
     try {
-      const [onus] = await pool.query('SELECT name, rx_power, status, olt_id, onu_index FROM hioso_onus');
-      const onuMap = {};
-      onus.forEach(o => {
-        if (o.name) onuMap[o.name.toLowerCase()] = o;
-      });
-
-      customers.forEach(c => {
-        const onu = (c.pppoe_username && onuMap[c.pppoe_username.toLowerCase()]) ||
-          (c.name && onuMap[c.name.toLowerCase()]);
-        c.redaman = onu ? onu.rx_power : 'N/A';
-        c.onu_status = onu ? onu.status : 'N/A';
-        c.olt_id = onu ? onu.olt_id : null;
-        c.onu_index = onu ? onu.onu_index : null;
-      });
+      const { enrichCustomersWithOnuSignal } = require('./helpers/olt');
+      await enrichCustomersWithOnuSignal(pool, customers);
     } catch (e) {
       console.error("Failed to load ONU data for map:", e.message);
     }
