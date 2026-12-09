@@ -7,14 +7,24 @@ if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto.subtle) {
     }
 }
 
-const makeWASocket = require('@whiskeysockets/baileys').default;
-const {
-    useMultiFileAuthState,
-    DisconnectReason,
-    fetchLatestBaileysVersion,
-    Browsers,
-    delay
-} = require('@whiskeysockets/baileys');
+let _baileysCache = null;
+async function loadBaileys() {
+    if (_baileysCache) return _baileysCache;
+    let mod;
+    try {
+        mod = require('@whiskeysockets/baileys');
+    } catch (err) {
+        if (err && (err.code === 'ERR_REQUIRE_ESM' || /ES Module/i.test(err.message || ''))) {
+            mod = await import('@whiskeysockets/baileys');
+        } else {
+            throw err;
+        }
+    }
+    const makeWASocket = mod.default?.default || mod.default || mod.makeWASocket;
+    _baileysCache = { ...mod, makeWASocket };
+    return _baileysCache;
+}
+const waitMs = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const axios = require('axios');
 const pino = require('pino');
 const qrcode = require('qrcode');
@@ -59,11 +69,26 @@ async function getBaileysVersion() {
     const fallbackVersion = [2, 3000, 1043857760];
 
     try {
+        const baileys = await loadBaileys();
+        if (typeof baileys.requestWaWebVersion === 'function') {
+            const webRes = await Promise.race([
+                baileys.requestWaWebVersion(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
+            ]);
+            if (webRes && Array.isArray(webRes.version)) {
+                cachedVersion = webRes.version;
+                console.log('[WA-LOCAL] Using Baileys requestWaWebVersion:', cachedVersion);
+                return cachedVersion;
+            }
+        }
+    } catch (e) {}
+
+    try {
         const swRes = await axios.get('https://web.whatsapp.com/sw.js', {
             responseType: 'text',
             timeout: 5000,
             headers: {
-                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
             }
         });
         const match = String(swRes.data || '').match(/\\?"client_revision\\?":\s*(\d+)/);
@@ -77,6 +102,7 @@ async function getBaileysVersion() {
     }
 
     try {
+        const { fetchLatestBaileysVersion } = await loadBaileys();
         const vRes = await Promise.race([
             fetchLatestBaileysVersion(),
             new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
@@ -105,7 +131,7 @@ async function cleanSocket() {
             sock.end(undefined);
         } catch (e) {}
         sock = null;
-        await delay(500); // Give OS socket a moment to release
+        await waitMs(500); // Give OS socket a moment to release
     }
 }
 
@@ -150,6 +176,7 @@ async function initWhatsApp(pool) {
                 fs.mkdirSync(AUTH_DIR, { recursive: true });
             }
 
+            const { makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers } = await loadBaileys();
             const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
             const version = await getBaileysVersion();
 
@@ -344,6 +371,30 @@ async function logoutWhatsApp(pool) {
 }
 
 /**
+ * Normalize Indonesian WhatsApp phone number digits (08xx / 8xx / 6208xx -> 628xx)
+ */
+function formatWhatsAppNumber(phone) {
+    let formatted = String(phone || '').replace(/\D/g, '');
+    if (!formatted) return '';
+    if (formatted.startsWith('620')) formatted = '62' + formatted.slice(3);
+    else if (formatted.startsWith('0')) formatted = '62' + formatted.slice(1);
+    else if (formatted.startsWith('8')) formatted = '62' + formatted;
+    return formatted;
+}
+
+function withTimeout(promise, ms, label) {
+    let timerId;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timerId = setTimeout(() => reject(new Error(label)), ms);
+        })
+    ]).finally(() => {
+        if (timerId) clearTimeout(timerId);
+    });
+}
+
+/**
  * Send local WhatsApp message via active socket
  */
 async function sendLocalWhatsApp(phone, message) {
@@ -351,7 +402,7 @@ async function sendLocalWhatsApp(phone, message) {
     if (connectionStatus !== 'READY' || !sock) {
         if (connectionStatus === 'RECONNECTING' || connectionStatus === 'INITIALIZING') {
             for (let i = 0; i < 6; i++) {
-                await delay(500);
+                await waitMs(500);
                 if (connectionStatus === 'READY' && sock) break;
             }
         }
@@ -359,26 +410,106 @@ async function sendLocalWhatsApp(phone, message) {
             return { success: false, message: `WhatsApp tidak terhubung (status: ${connectionStatus})` };
         }
     }
-    try {
-        let formatted = String(phone || '').replace(/\D/g, '');
-        if (!formatted) {
-            return { success: false, message: 'Nomor WhatsApp tidak valid' };
+
+    const formatted = formatWhatsAppNumber(phone);
+    if (!formatted) {
+        return { success: false, message: 'Nomor WhatsApp tidak valid' };
+    }
+
+    const defaultJid = `${formatted}@s.whatsapp.net`;
+    let targetJid = defaultJid;
+    let altLidJid = null;
+
+    // Resolve registered JID / LID via onWhatsApp if supported
+    if (typeof sock.onWhatsApp === 'function') {
+        try {
+            const checkRes = await withTimeout(
+                sock.onWhatsApp('+' + formatted),
+                8000,
+                'Timeout memeriksa nomor WhatsApp'
+            );
+            const info = Array.isArray(checkRes) ? checkRes[0] : null;
+            if (info) {
+                if (info.exists === false) {
+                    return { success: false, message: `Nomor ${phone} tidak terdaftar di WhatsApp` };
+                }
+                if (info.jid) targetJid = info.jid;
+                if (info.lid) altLidJid = info.lid;
+            }
+        } catch (checkErr) {
+            console.warn('[WA-LOCAL] onWhatsApp lookup skipped:', checkErr.message);
         }
-        if (formatted.startsWith('0')) formatted = '62' + formatted.slice(1);
-        const chatId = formatted + '@s.whatsapp.net';
-        let timerId;
-        await Promise.race([
-            sock.sendMessage(chatId, { text: message }),
-            new Promise((_, reject) => {
-                timerId = setTimeout(() => reject(new Error('Timeout mengirim pesan WhatsApp (15 detik)')), 15000);
-            })
-        ]).finally(() => {
-            if (timerId) clearTimeout(timerId);
-        });
+    }
+
+    // Check Baileys 7 lidMapping store as optional alternate JID
+    if (!altLidJid && sock.signalRepository?.lidMapping?.getLIDForPN) {
+        try {
+            const mapped = await sock.signalRepository.lidMapping.getLIDForPN(formatted);
+            if (mapped) altLidJid = mapped.includes('@') ? mapped : `${mapped}@lid`;
+        } catch (e) {}
+    }
+
+    const attemptSend = async (jid) => {
+        return await withTimeout(
+            sock.sendMessage(jid, { text: message }),
+            15000,
+            'Timeout mengirim pesan WhatsApp (15 detik)'
+        );
+    };
+
+    try {
+        await attemptSend(targetJid);
         return { success: true };
     } catch (e) {
-        console.error('[WA-LOCAL] Error sending message:', e);
-        return { success: false, message: e.message };
+        const errMsg = e?.message || 'Unknown error';
+        console.error(`[WA-LOCAL] Error sending message to ${targetJid}:`, {
+            message: errMsg,
+            statusCode: e?.output?.statusCode || e?.data,
+            stack: e?.stack
+        });
+
+        // If bad-request on PN JID and LID is safely supported, try sending via LID
+        const canUseLid = Boolean(altLidJid && altLidJid !== targetJid && sock.authState?.creds?.me?.lid);
+        if (/bad-request/i.test(errMsg) && canUseLid) {
+            try {
+                console.log(`[WA-LOCAL] Retrying send via LID ${altLidJid}...`);
+                await attemptSend(altLidJid);
+                return { success: true };
+            } catch (lidErr) {
+                console.error(`[WA-LOCAL] LID retry failed (${altLidJid}):`, lidErr.message);
+            }
+        }
+
+        // Fallback: retry bypassing stale userDevicesCache via generateWAMessage + relayMessage
+        if (/bad-request/i.test(errMsg) && typeof sock.relayMessage === 'function') {
+            try {
+                const baileys = await loadBaileys();
+                if (typeof baileys.generateWAMessage === 'function' && sock.user?.id) {
+                    const fullMsg = await baileys.generateWAMessage(targetJid, { text: message }, {
+                        userJid: sock.user.id
+                    });
+                    await withTimeout(
+                        sock.relayMessage(targetJid, fullMsg.message, {
+                            messageId: fullMsg.key.id,
+                            useUserDevicesCache: false
+                        }),
+                        15000,
+                        'Timeout mengirim pesan WhatsApp (15 detik)'
+                    );
+                    return { success: true };
+                }
+            } catch (relayErr) {
+                console.error('[WA-LOCAL] Fresh-device relay retry failed:', relayErr.message);
+            }
+        }
+
+        if (/bad-request/i.test(errMsg)) {
+            return {
+                success: false,
+                message: 'bad-request — Sesi WA atau library Baileys perlu diperbarui. Jalankan "npm install" di server lalu klik Putus Sesi & scan ulang QR di Pengaturan → WhatsApp.'
+            };
+        }
+        return { success: false, message: errMsg };
     }
 }
 

@@ -9,7 +9,7 @@
     "build-secure": "node scripts/obfuscate.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "^7.2.0",
     "archiver": "^8.0.0",
     "axios": "^1.6.8",
     "bcryptjs": "^2.4.3",
