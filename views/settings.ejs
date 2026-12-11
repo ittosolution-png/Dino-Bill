@@ -511,29 +511,68 @@
 
 
         <div id="tab-acs" class="tab-content card" style="display:none">
+            <% const curAcsMode = settings.acs_mode || (settings.acs_url ? 'external' : 'builtin'); %>
             <h2 class="section-title">🌐 <%= t.genieacs_config %></h2>
-            <div class="form-group"><label><%= t.acs_api_url %></label><input type="text" id="acs_url" class="form-control" value="<%=settings.acs_url||''%>" placeholder="http://127.0.0.1:7557"></div>
-            <div class="form-row">
-                <div class="form-group"><label><%= t.api_username %></label><input type="text" id="acs_user" class="form-control" value="<%=settings.acs_user||''%>"></div>
-                <div class="form-group"><label><%= t.api_password %></label><input type="password" id="acs_pass" class="form-control" value="<%=settings.acs_pass||''%>"></div>
-            </div>
-            <div class="form-row">
-                <div class="form-group">
-                    <label><%= t.pppoe_user_path %></label>
-                    <input type="text" id="acs_path_pppoe" class="form-control" value="<%=settings.acs_path_pppoe||''%>" placeholder="VirtualParameters.PPPoEUser">
-                </div>
-                <div class="form-group">
-                    <label><%= t.ip_wan_path %></label>
-                    <input type="text" id="acs_path_ip" class="form-control" value="<%=settings.acs_path_ip||''%>" placeholder="VirtualParameters.IPAddress">
-                </div>
-            </div>
             <div class="form-group">
-                <label><%= t.additional_vparams %></label>
-                <p class="setting-desc"><%= t.vparams_instruction %><br>Contoh: <code>VirtualParameters.OpticalPower</code>, <code>VirtualParameters.Uptime</code></p>
-                <textarea id="acs_vparams" class="form-control" rows="4" placeholder="VirtualParameters.OpticalPower&#10;VirtualParameters.Uptime"><%=settings.acs_vparams||''%></textarea>
+                <label>Mode ACS</label>
+                <select id="acs_mode" class="form-control" onchange="toggleAcsModeFields()">
+                    <option value="builtin" <%= curAcsMode === 'builtin' ? 'selected' : '' %>>Built-in Dino-ACS (Ringan — Tanpa GenieACS/MongoDB)</option>
+                    <option value="external" <%= curAcsMode === 'external' ? 'selected' : '' %>>GenieACS Eksternal (API Port 7557)</option>
+                </select>
             </div>
-            <div style="display:flex;gap:10px">
-                <button class="btn btn-primary" onclick="save(['acs_url','acs_user','acs_pass','acs_vparams','acs_path_pppoe','acs_path_ip'])">💾 <%= t.save %></button>
+
+            <div id="acsBuiltinFields" style="display:<%= curAcsMode === 'builtin' ? 'block' : 'none' %>">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Port CWMP / TR-069 Server</label>
+                        <input type="number" id="acs_cwmp_port" class="form-control" value="<%=settings.acs_cwmp_port||'7547'%>" placeholder="7547">
+                    </div>
+                    <div class="form-group">
+                        <label>CWMP Username (opsional, kosongkan jika terbuka)</label>
+                        <input type="text" id="acs_cwmp_user" class="form-control" value="<%=settings.acs_cwmp_user||''%>">
+                    </div>
+                    <div class="form-group">
+                        <label>CWMP Password (opsional)</label>
+                        <input type="password" id="acs_cwmp_pass" class="form-control" value="<%=settings.acs_cwmp_pass||''%>">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Default Connection Request User (Summon)</label>
+                        <input type="text" id="acs_cr_user" class="form-control" value="<%=settings.acs_cr_user||''%>" placeholder="Otomatis dari ONT jika kosong">
+                    </div>
+                    <div class="form-group">
+                        <label>Default Connection Request Password</label>
+                        <input type="password" id="acs_cr_pass" class="form-control" value="<%=settings.acs_cr_pass||''%>">
+                    </div>
+                </div>
+            </div>
+
+            <div id="acsExternalFields" style="display:<%= curAcsMode === 'external' ? 'block' : 'none' %>">
+                <div class="form-group"><label><%= t.acs_api_url %></label><input type="text" id="acs_url" class="form-control" value="<%=settings.acs_url||''%>" placeholder="http://127.0.0.1:7557"></div>
+                <div class="form-row">
+                    <div class="form-group"><label><%= t.api_username %></label><input type="text" id="acs_user" class="form-control" value="<%=settings.acs_user||''%>"></div>
+                    <div class="form-group"><label><%= t.api_password %></label><input type="password" id="acs_pass" class="form-control" value="<%=settings.acs_pass||''%>"></div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label><%= t.pppoe_user_path %></label>
+                        <input type="text" id="acs_path_pppoe" class="form-control" value="<%=settings.acs_path_pppoe||''%>" placeholder="VirtualParameters.PPPoEUser">
+                    </div>
+                    <div class="form-group">
+                        <label><%= t.ip_wan_path %></label>
+                        <input type="text" id="acs_path_ip" class="form-control" value="<%=settings.acs_path_ip||''%>" placeholder="VirtualParameters.IPAddress">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label><%= t.additional_vparams %></label>
+                    <p class="setting-desc"><%= t.vparams_instruction %><br>Contoh: <code>VirtualParameters.OpticalPower</code>, <code>VirtualParameters.Uptime</code></p>
+                    <textarea id="acs_vparams" class="form-control" rows="4" placeholder="VirtualParameters.OpticalPower&#10;VirtualParameters.Uptime"><%=settings.acs_vparams||''%></textarea>
+                </div>
+            </div>
+
+            <div style="display:flex;gap:10px; margin-top:8px">
+                <button class="btn btn-primary" onclick="save(['acs_mode','acs_cwmp_port','acs_cwmp_user','acs_cwmp_pass','acs_cr_user','acs_cr_pass','acs_url','acs_user','acs_pass','acs_vparams','acs_path_pppoe','acs_path_ip'])">💾 <%= t.save %></button>
                 <button class="btn" style="background:rgba(139,92,246,.15);color:var(--secondary);border:1px solid rgba(139,92,246,.3)" onclick="testACS()">🌐 <%= t.test_acs_connection %></button>
             </div>
         </div>
@@ -968,11 +1007,17 @@ async function uploadDatabaseBackup() {
     }
     fileInput.value = '';
 }
+function toggleAcsModeFields() {
+    const mode = document.getElementById('acs_mode').value;
+    document.getElementById('acsBuiltinFields').style.display = mode === 'builtin' ? 'block' : 'none';
+    document.getElementById('acsExternalFields').style.display = mode === 'external' ? 'block' : 'none';
+}
 async function testACS(){
+    const mode=document.getElementById('acs_mode').value;
     const url=document.getElementById('acs_url').value;
-    if(!url)return alert('Masukkan URL ACS dulu');
-    showToast('⏳ Testing ACS connection...','success');
-    const res=await fetch('/settings/api/test-acs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+    if(mode==='external'&&!url)return alert('Masukkan URL ACS dulu');
+    showToast('⏳ Testing ACS...','success');
+    const res=await fetch('/settings/api/test-acs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,mode})});
     const d=await res.json();showToast(d.message,d.success?'success':'error');
 }
 

@@ -113,6 +113,10 @@ router.post('/api/save', async (req, res) => {
             const { initWhatsApp } = require('../helpers/whatsapp');
             initWhatsApp(pool).catch(e => console.error('[WA-INIT-SAVE] Error:', e.message));
         }
+        if ('acs_mode' in entries || 'acs_cwmp_port' in entries || 'acs_url' in entries) {
+            const { startBuiltinAcs } = require('../helpers/dino_acs');
+            await startBuiltinAcs(pool).catch(e => console.error('[Dino-ACS SAVE] Error:', e.message));
+        }
         res.json({ success: true, message: 'Pengaturan berhasil disimpan' });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
@@ -458,8 +462,17 @@ router.post('/api/test-pppoe-monitor', async (req, res) => {
 });
 
 router.post('/api/test-acs', async (req, res) => {
-    const { url } = req.body;
+    const { url, mode } = req.body;
     try {
+        if (mode === 'builtin' || (!url && !mode)) {
+            const { getAcsRuntimeStatus } = require('../helpers/dino_acs');
+            const st = getAcsRuntimeStatus();
+            const [[cnt]] = await pool.query('SELECT COUNT(*) as total FROM acs_devices');
+            if (st.running) {
+                return res.json({ success: true, message: `Built-in Dino-ACS aktif di port CWMP ${st.port} (${cnt ? cnt.total : 0} ONT terdaftar).` });
+            }
+            return res.json({ success: false, message: `Built-in Dino-ACS belum aktif pada port ${st.port}. Simpan pengaturan untuk memulai.` });
+        }
         const axios = require('axios');
         const response = await axios.get(`${url}/devices`, { timeout: 10000 });
         res.json({ success: true, message: `Berhasil! Terhubung ke GenieACS. HTTP ${response.status}` });

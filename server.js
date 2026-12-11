@@ -955,6 +955,18 @@ SESSION_SECRET=${Math.random().toString(36).substring(2, 15)}
     if (!pppoe) return res.json({ success: false, message: 'PPPoE user required' });
 
     try {
+      const { resolveAcsMode, getDeviceByPppoe, queueDeviceTask } = require('./helpers/dino_acs');
+      const { mode: acsMode } = await resolveAcsMode(pool);
+      if (acsMode === 'builtin') {
+        let dev = await getDeviceByPppoe(pool, pppoe);
+        if (!dev) return res.json({ success: false, message: 'ONT belum terdaftar di Built-in ACS' });
+        if (!dev.ssid) {
+          await queueDeviceTask(pool, dev.id, 'refresh', {}, true, 2500);
+          dev = await getDeviceByPppoe(pool, pppoe);
+        }
+        return res.json({ success: true, ssid: (dev && dev.ssid) || 'Unknown', password: (dev && dev.wifi_password) || 'Unknown' });
+      }
+
       const [settingsRows] = await pool.query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN ('acs_url', 'acs_user', 'acs_pass', 'acs_path_pppoe')");
       const s = {}; settingsRows.forEach(r => s[r.setting_key] = r.setting_value);
 
@@ -2111,6 +2123,8 @@ const startServer = () => {
           initWhatsApp(pool).catch(err => console.error('[WA-INIT] Error:', err));
         }
       }).catch(() => { });
+      const { startBuiltinAcs } = require('./helpers/dino_acs');
+      startBuiltinAcs(pool).catch(err => console.error('[Dino-ACS INIT] Error:', err.message));
     }
   });
   server.setTimeout(300000);

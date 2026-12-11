@@ -611,11 +611,23 @@ router.get('/tickets', requirePortalAuth, async (req, res) => {
     }
 });
 
-// GET /portal/wifi — Fetch SSID & Password from GenieACS
+// GET /portal/wifi — Fetch SSID & Password from Built-in Dino-ACS or GenieACS
 router.get('/wifi', requirePortalAuth, async (req, res) => {
     try {
         const [[customer]] = await pool.query('SELECT pppoe_username FROM customers WHERE id = ?', [req.session.customerId]);
         if (!customer || !customer.pppoe_username) return res.json({ success: false, message: 'PPPoE Username tidak ditemukan' });
+
+        const { resolveAcsMode, getDeviceByPppoe, queueDeviceTask } = require('../helpers/dino_acs');
+        const { mode: acsMode } = await resolveAcsMode(pool);
+        if (acsMode === 'builtin') {
+            let dev = await getDeviceByPppoe(pool, customer.pppoe_username);
+            if (!dev) return res.json({ success: false, message: 'ONT tidak terdeteksi online di ACS' });
+            if (!dev.ssid) {
+                await queueDeviceTask(pool, dev.id, 'refresh', {}, true, 2500);
+                dev = await getDeviceByPppoe(pool, customer.pppoe_username);
+            }
+            return res.json({ success: true, ssid: (dev && dev.ssid) || '', password: (dev && dev.wifi_password) || '' });
+        }
 
         const [settingsRows] = await pool.query("SELECT * FROM settings WHERE setting_key IN ('acs_url', 'acs_user', 'acs_pass', 'acs_path_pppoe')");
         const s = {}; settingsRows.forEach(r => s[r.setting_key] = r.setting_value);
@@ -668,6 +680,20 @@ router.post('/wifi', requirePortalAuth, validateCsrfToken, async (req, res) => {
 
     try {
         const [[customer]] = await pool.query('SELECT pppoe_username FROM customers WHERE id = ?', [req.session.customerId]);
+        if (!customer || !customer.pppoe_username) return res.json({ success: false, message: 'PPPoE Username tidak ditemukan' });
+
+        const { resolveAcsMode, getDeviceByPppoe, queueDeviceTask } = require('../helpers/dino_acs');
+        const { mode: acsMode } = await resolveAcsMode(pool);
+        if (acsMode === 'builtin') {
+            const dev = await getDeviceByPppoe(pool, customer.pppoe_username);
+            if (!dev) return res.json({ success: false, message: 'ONT tidak ditemukan di Built-in ACS' });
+            const tRes = await queueDeviceTask(pool, dev.id, 'setWifi', { ssid, password: password || '', wlanIndex: 1 }, true, 3000);
+            if (tRes.completed && !tRes.success) {
+                return res.json({ success: false, message: 'Gagal update WiFi: ' + tRes.message });
+            }
+            return res.json({ success: true, message: 'Pengaturan WiFi sedang dikirim ke ONT. WiFi akan segera berubah.' });
+        }
+
         const [settingsRows] = await pool.query("SELECT * FROM settings WHERE setting_key IN ('acs_url', 'acs_user', 'acs_pass', 'acs_path_pppoe')");
         const s = {}; settingsRows.forEach(r => s[r.setting_key] = r.setting_value);
         if (!s.acs_url) return res.json({ success: false, message: 'ACS belum dikonfigurasi' });

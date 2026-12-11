@@ -571,6 +571,31 @@ async function getAcsSettings(pool) {
 async function fetchGenieAcsSignalMap(pool) {
     const map = {};
     try {
+        const { resolveAcsMode } = require('./dino_acs');
+        const { mode: acsMode } = await resolveAcsMode(pool);
+        if (acsMode === 'builtin') {
+            const [rows] = await pool.query(
+                'SELECT id, pppoe_username, rx_power, last_inform, wan_connections_json FROM acs_devices WHERE rx_power IS NOT NULL AND rx_power != ""'
+            );
+            const now = Date.now();
+            for (const dev of rows) {
+                const lastInformMs = dev.last_inform ? new Date(dev.last_inform).getTime() : 0;
+                const status = (lastInformMs && (now - lastInformMs < 600000)) ? 'Up' : 'Down';
+                const entry = { deviceId: dev.id, rx_power: dev.rx_power, status, lastInformMs };
+                const usernames = new Set();
+                if (dev.pppoe_username) usernames.add(dev.pppoe_username.trim());
+                try {
+                    const wans = JSON.parse(dev.wan_connections_json || '[]');
+                    wans.forEach(w => { if (w && w.username) usernames.add(String(w.username).trim()); });
+                } catch (_) {}
+                for (const u of usernames) {
+                    const key = u.toLowerCase();
+                    if (!map[key] || entry.lastInformMs > map[key].lastInformMs) map[key] = entry;
+                }
+            }
+            return map;
+        }
+
         const s = await getAcsSettings(pool);
         if (!s.acs_url) return map;
 
@@ -829,11 +854,27 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, customer_name, r
         console.warn('[LIVE ONU INFO] OLT sync failed:', e.message);
     }
 
-    // 3. Fallback to GenieACS only if OLT did not return this ONU
+    // 3. Fallback to Built-in Dino-ACS or GenieACS if OLT did not return this ONU
     if (pppoe) {
         try {
-            const s = await getAcsSettings(pool);
-            if (s.acs_url) {
+            const { resolveAcsMode, getDeviceByPppoe, queueDeviceTask } = require('./dino_acs');
+            const { mode: acsMode } = await resolveAcsMode(pool);
+            if (acsMode === 'builtin') {
+                let dev = await getDeviceByPppoe(pool, pppoe);
+                let gotLiveAcs = false;
+                if (dev && (refresh || force)) {
+                    const taskRes = await queueDeviceTask(pool, dev.id, 'refresh', {}, true, 2500);
+                    gotLiveAcs = Boolean(taskRes && taskRes.completed && taskRes.success);
+                    dev = await getDeviceByPppoe(pool, pppoe);
+                }
+                if (dev && dev.rx_power) {
+                    const lastInformMs = dev.last_inform ? new Date(dev.last_inform).getTime() : 0;
+                    const status = (lastInformMs && (Date.now() - lastInformMs < 600000)) ? 'Up' : 'Down';
+                    return { success: true, rx_power: dev.rx_power, status, source: 'dino_acs', live: gotLiveAcs };
+                }
+            } else {
+                const s = await getAcsSettings(pool);
+                if (s.acs_url) {
                 const baseUrl = s.acs_url.replace(/\/+$/, '');
                 const auth = s.acs_user ? { username: s.acs_user, password: s.acs_pass } : undefined;
                 const customVParams = s.acs_vparams ? s.acs_vparams.split(/\r?\n/).map(x => x.trim()).filter(Boolean) : [];
@@ -884,6 +925,7 @@ async function getRealtimeOnuInfo(pool, { olt_id, index, pppoe, customer_name, r
                     if (rx) {
                         return { success: true, rx_power: rx, status, source: 'genieacs', live: gotLiveAcs };
                     }
+                }
                 }
             }
         } catch (e) {
